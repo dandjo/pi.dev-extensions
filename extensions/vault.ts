@@ -21,8 +21,12 @@
  * - vault_login logs in with OIDC through the vault CLI: the browser opens the identity provider's page, and the new
  *   token goes to ~/.vault-token. Without the vault CLI on the PATH the extension adds no vault_login.
  * - A renewable token is renewed on use: before a vault_* call, when less than half its TTL (at most 30 minutes) is
- *   left. A token nobody uses expires as Vault set it. Once Vault renews no further (its maximum TTL), the call's
- *   result says until when the token holds.
+ *   left. Once Vault renews no further (its maximum TTL), the call's result says until when the token holds.
+ * - While a session runs, the token is renewed in the background as well, by the same rule: a few seconds after
+ *   session_start and then every 5 minutes, one timer per process (also across /reload), reading the token anew each
+ *   time, so that a login in a terminal holds at once. It stops with a token that cannot be renewed, is rejected, or
+ *   has reached its maximum TTL, until the token changes, and it says nothing. Otherwise a token nobody uses
+ *   expires as Vault set it.
  */
 
 import { spawn } from "node:child_process";
@@ -39,6 +43,11 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const LOGIN_TIMEOUT_MS = 180_000;
 /** Renew the token when less than this, or half its TTL, is left. */
 const RENEW_BELOW_S = 30 * 60;
+/** The background renewal: its first look after session_start, and the time between two looks. */
+const RENEW_FIRST_MS = 5_000;
+const RENEW_EVERY_MS = 5 * 60_000;
+/** The background renewal's timer and the extension instance it belongs to, process-wide, across /reload. */
+const RENEWAL_TIMER = Symbol.for("pi.vault.renewal-timer");
 /** How long a command that gives a field its value may take. */
 const COMMAND_TIMEOUT_MS = 60_000;
 const RUN_TIMEOUT_DEFAULT_S = 300;
@@ -154,46 +163,82 @@ async function lookupSelf(signal?: AbortSignal): Promise<Token | undefined> {
 	throw new Error(`Vault could not check the token: ${errors || `it answered ${answer.status}`}`);
 }
 
-/** Until when the token needs no look: it is far from expiry, or cannot be renewed. Kept per token. */
-let renewal: { token: string; checkAfter: number } | undefined;
+/**
+ * What keepAlive found out, kept per token: until when the token needs no look (it is far from expiry), or that it
+ * needs none until it changes (it cannot be renewed, Vault rejects it, or it has reached its maximum TTL, which ends it
+ * at expiresAt).
+ */
+let renewal: { token: string; checkAfter: number; expiresAt?: number } | undefined;
+
+const expiryNote = (leftS: number) => {
+	const until = new Date(Date.now() + leftS * 1000).toISOString().replace(/\.\d+Z$/, "Z");
+	return `The Vault token expires in ${Math.max(0, Math.round(leftS / 60))} minutes (${until}) and Vault renews it no further: ${loginHint()} then.`;
+};
 
 /**
  * Renews the token when little of its TTL is left. Returns a note for the call's result once Vault renews no further;
- * every failure is left to the call itself.
+ * every failure is left to the call itself. The one rule for the renewal on use and the background renewal.
  */
 async function keepAlive(signal?: AbortSignal): Promise<string | undefined> {
 	try {
 		const secret = token();
-		if (!secret || (renewal?.token === secret && Date.now() < renewal.checkAfter)) return undefined;
+		if (!secret) return undefined;
+		if (renewal?.token === secret) {
+			// At its maximum TTL: no renewal extends it any more.
+			if (renewal.expiresAt !== undefined) return renewal.expiresAt > Date.now() ? expiryNote((renewal.expiresAt - Date.now()) / 1000) : undefined;
+			if (Date.now() < renewal.checkAfter) return undefined;
+		}
+		const remember = (lookInS: number, expiresInS?: number) => {
+			renewal = { token: secret, checkAfter: Date.now() + lookInS * 1000, expiresAt: expiresInS === undefined ? undefined : Date.now() + expiresInS * 1000 };
+		};
 		const self = await lookupSelf(signal);
-		if (!self) return undefined;
-		const ttl = Number(self.ttl ?? 0);
-		if (!self.renewable || ttl <= 0) {
-			renewal = { token: secret, checkAfter: Number.POSITIVE_INFINITY };
+		if (!self) {
+			// Rejected: expired or revoked. A login brings a new token.
+			remember(Number.POSITIVE_INFINITY);
 			return undefined;
 		}
-		// A renewal sets the TTL anew from now: only when less than half the original one is left, so it never shortens it.
+		const ttl = Number(self.ttl ?? 0);
+		if (!self.renewable || ttl <= 0) {
+			remember(Number.POSITIVE_INFINITY);
+			return undefined;
+		}
+		// A renewal sets the TTL anew from now: only when less than half the original one is left, so it never
+		// shortens it.
 		const below = Math.min(RENEW_BELOW_S, Number(self.creation_ttl ?? 0) / 2 || RENEW_BELOW_S);
 		if (ttl >= below) {
-			renewal = { token: secret, checkAfter: Date.now() + (ttl - below) * 1000 };
+			remember(ttl - below);
 			return undefined;
 		}
 		const answer = await call("POST", "auth/token/renew-self", signal, {});
 		if (answer.status !== 200) {
-			renewal = { token: secret, checkAfter: Date.now() + 60_000 };
+			remember(60);
 			return undefined;
 		}
 		const left = Number(answer.json?.auth?.lease_duration ?? 0);
 		if (left >= below) {
-			renewal = { token: secret, checkAfter: Date.now() + (left - below) * 1000 };
+			remember(left - below);
 			return undefined;
 		}
-		const until = new Date(Date.now() + left * 1000).toISOString().replace(/\.\d+Z$/, "Z");
-		return `The Vault token expires in ${Math.max(0, Math.round(left / 60))} minutes (${until}) and Vault renews it no further: ${loginHint()} then.`;
+		// Vault renews no further: its maximum TTL ends the token sooner than a renewal would.
+		remember(Number.POSITIVE_INFINITY, left);
+		return expiryNote(left);
 	} catch {
 		return undefined;
 	}
 }
+
+/** The last keepAlive started; the next one waits for it, so that two never renew the token at the same time. */
+let renewing: Promise<unknown> = Promise.resolve();
+
+function keepAliveInTurn(signal?: AbortSignal): Promise<string | undefined> {
+	const next = renewing.then(() => keepAlive(signal));
+	renewing = next.catch(() => undefined);
+	return next;
+}
+
+type RenewalTimer = { timer?: ReturnType<typeof setTimeout>; owner?: object };
+
+const renewalTimer = () => ((globalThis as Record<symbol, unknown>)[RENEWAL_TIMER] ??= {}) as RenewalTimer;
 
 const describeToken = (self: Token) =>
 	`${self.display_name ?? "?"}, valid until ${self.expire_time ?? "it is revoked"}, policies: ${[...(self.policies ?? []), ...(self.identity_policies ?? [])].join(", ") || "none"}`;
@@ -404,11 +449,43 @@ export default function (pi: ExtensionAPI) {
 	if (!process.env.VAULT_ADDR?.trim()) return;
 	registerPreview("vault_run");
 
+	// The background renewal: one timer per process, owned by the extension instance of the session that runs; it uses
+	// neither pi nor a ctx, and stops with session_shutdown.
+	const instance = {};
+	let live = false;
+	const schedule = (delayMs: number) => {
+		const shared = renewalTimer();
+		if (shared.timer) clearTimeout(shared.timer);
+		shared.owner = instance;
+		shared.timer = setTimeout(() => {
+			if (!live || renewalTimer().owner !== instance) return;
+			void keepAliveInTurn()
+				.catch(() => undefined)
+				.then(() => {
+					if (live && renewalTimer().owner === instance) schedule(RENEW_EVERY_MS);
+				})
+				.catch(() => undefined);
+		}, delayMs);
+		shared.timer.unref?.();
+	};
+	pi.on("session_start", () => {
+		live = true;
+		schedule(RENEW_FIRST_MS);
+	});
+	pi.on("session_shutdown", () => {
+		live = false;
+		const shared = renewalTimer();
+		if (shared.owner !== instance) return;
+		if (shared.timer) clearTimeout(shared.timer);
+		shared.timer = undefined;
+		shared.owner = undefined;
+	});
+
 	const renewed = new Set(["vault_list", "vault_secret", "vault_run", "vault_write"]);
 	const notes = new Map<string, string>();
 	pi.on("tool_call", async (event, ctx) => {
 		if (!renewed.has(event.toolName)) return;
-		const note = await keepAlive(ctx.signal);
+		const note = await keepAliveInTurn(ctx.signal);
 		if (note) notes.set(event.toolCallId, note);
 	});
 	pi.on("tool_result", (event) => {
