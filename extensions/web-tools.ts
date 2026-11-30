@@ -29,11 +29,12 @@ const USER_AGENT = "Mozilla/5.0 (compatible; pi-web-fetch/1.0; +https://pi.dev)"
 // Prefix of a raw capture (id_: the page as archived, without the Wayback toolbar); the timestamp 2 picks the latest.
 const ARCHIVE_LATEST = "https://web.archive.org/web/2id_/";
 const CAPTURE = /^https?:\/\/web\.archive\.org\/web\/(\d{4})(\d{2})(\d{2})\d*id_\/(https?:\/\/.+)$/;
-// The browser for a page anyone may read is one of its own, such as Playwright's, not the user's own browser with
-// the user's logins and tabs.
+// The browser for a page anyone may read is one without the user's logins: one of its own, such as Playwright's, or
+// an isolated context of the user's browser; not the user's own tabs with their logins.
 const BROWSER_HINT =
-	"read it in a real browser instead, with a browser tool that runs a browser of its own, such as Playwright, " +
-	"rather than one attached to the user's browser, which is for pages that need the user's login";
+	"read it in a real browser instead, without the user's logins: a browser tool that runs a browser of its own, " +
+	"such as Playwright, or a tab in an isolated context of the user's browser (Chrome DevTools MCP: new_page with " +
+	"isolatedContext), rather than a tab with the user's logins, which is for pages that need them";
 /** Below this many characters of text, an HTML page with scripts counts as built by JavaScript. */
 const THIN_PAGE_CHARS = 300;
 const CONFIG_FILE = path.join(getAgentDir(), "web-tools.json");

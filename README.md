@@ -231,7 +231,7 @@ change it under `/mcp` in Pi. The entry then reads:
 }
 ```
 
-`pi mcp list` must now report `chrome-devtools: connected, 32 tools (deferred, global)`.
+`pi mcp list` must now report `chrome-devtools: connected, 33 tools (deferred, global)`.
 On the first browser action, Chrome asks whether to allow the connection —
 choose **Allow**. What the connection can see and why it is set up this way:
 [Browser control](#browser-control).
@@ -546,13 +546,15 @@ enters the conversation, not the page.
   `{"waybackFallback": false}` in `~/.pi/agent/web-tools.json` turns that off.
   Other blocks (Reddit), and a challenged page without a capture, end in an
   error that points to a browser tool.
-- That pointer names a browser tool that runs a browser of its own, such as
-  Playwright, rather than one attached to your browser, which is for pages
-  that need your login. It also comes with a Wayback Machine capture (for
-  when the page must be current), with a page without text, and above a page
-  that has scripts but less than 300 characters of text without them, which
-  is likely built by JavaScript. Whether the model then opens a browser is
-  its choice; `web_fetch` never does.
+- That pointer names a browser without your logins: one of its own, such as
+  Playwright's, or a tab in an isolated context of your Chrome (Chrome
+  DevTools MCP's `new_page` with `isolatedContext`), rather than a tab with
+  your logins, which is for pages that need them. It also comes with a
+  Wayback Machine capture (for when the page must be current), with a page
+  without text, and above a page that has scripts but less than 300
+  characters of text without them, which is likely built by JavaScript.
+  Whether the model then opens a browser is its choice; `web_fetch` never
+  does.
 - Redirects within the same site are followed. A redirect to another site is
   reported, and the model decides whether to fetch the target.
 - Text pages only: HTML, plain text, JSON, XML. PDFs and other files are refused
@@ -2500,7 +2502,7 @@ together with `source_check` (evidence for a claim) and `get_search_content`
 ## Browser control
 
 - [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp)
-  from the Chrome DevTools team gives the model 32 tools: open, switch, and
+  from the Chrome DevTools team gives the model 33 tools: open, switch, and
   close tabs, navigate, read a page as an accessibility snapshot, click, fill
   forms, press keys, take screenshots, read console messages and network
   requests, record performance traces, and run Lighthouse audits.
@@ -2512,11 +2514,15 @@ together with `source_check` (evidence for a claim) and `get_search_content`
 - The server sees every open tab of that profile. Tab titles and URLs reach the
   model with each tab action — mail, messengers, and client systems included.
   For confidential work, give the agent a Chrome profile of its own.
+- For a page that needs no login, the model opens a tab in an isolated
+  context (`new_page` with `isolatedContext`): a browser context of its own
+  in your Chrome, without your cookies and logins; pages of the same context
+  share theirs.
 - `--no-usage-statistics` and `--no-performance-crux` stop the server from
   sending usage data to Google and the URLs of performance traces to the CrUX
   API. Keep both.
 - `@latest` makes `npx` fetch the newest release at every start.
-- `"exposure": "deferred"` keeps the 32 tools out of the context until
+- `"exposure": "deferred"` keeps the 33 tools out of the context until
   `tool_search` loads the ones a task needs; the model then calls them
   directly, and screenshots and snapshots reach it as they are. With Pi's
   default, `codemode`, only scripts could call them. `--slim` is no
