@@ -23,6 +23,10 @@
  *   makes itself are not followed; the script's view lists them. Commands the user runs with ! are not shown.
  * - It always shows the call written last: an edit of another file switches the preview to it, a bash call to the
  *   command, an edit after it back to the file.
+ * - While background-agents.ts shows a subagent's transcript in place of the conversation, the preview shows that
+ *   subagent's calls instead: at once the last of them in its session file, with its result, then the calls it writes
+ *   and runs; back on the conversation, the session's own calls again. Its changed lines keep their bar until its
+ *   next prompt.
  * - The mouse wheel scrolls; once the user scrolls, following pauses until the next call starts. alt+g moves the
  *   keyboard into the panel and back; there ↑↓ PgUp/PgDn Home/End scroll, Esc returns, x closes. ✕ closes too.
  * - It opens on its own at the session's first edit, write, bash, or codemode call when the terminal has 144 columns,
@@ -37,6 +41,11 @@
  * nested calls) and the result; bash's exit code from its structured result or its "Command exited with code N". The
  * panel splits Pi's fullscreen layout through tui.setLayoutRoot(); when that layout is not the one this was built
  * against (a VStack of transcript and dock, Pi 1.6), the preview does not open.
+ *
+ * The subagent shown is the one whose events subagents.ts sends out ("subagents:watch", which background-agents.ts
+ * sets while it shows that subagent, then "subagents:event"); "subagents:state" tells whether it still works. Its
+ * events come over RPC, where a message_update carries only the change: a call's argument deltas are put together by
+ * their block's content index.
  */
 
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
@@ -58,7 +67,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -166,6 +175,61 @@ interface LiveEdit {
 	done?: boolean;
 	failed?: boolean;
 	stopped?: boolean;
+}
+
+/** The calls of one conversation: the session's own, or those of the subagent the preview shows. */
+interface Source {
+	live: Map<string, LiveEdit>;
+	/** The sequence number of the call written last. */
+	seq: number;
+	/** The call the preview follows. */
+	current?: LiveEdit;
+	/** Changed lines per file, until the next prompt. */
+	marks: Map<string, Set<number>>;
+	/** The tool call blocks being written, by content index: over RPC a delta names only the index. */
+	blocks: Map<number, { id: string; name: string }>;
+}
+
+function newSource(): Source {
+	return { live: new Map(), seq: 0, marks: new Map(), blocks: new Map() };
+}
+
+/** A change of a tool call block (message_update): in process with the whole message, over RPC the change alone. */
+interface CallUpdate {
+	type?: unknown;
+	contentIndex?: unknown;
+	delta?: unknown;
+	toolCall?: unknown;
+	/** toolcall_start over RPC: the call's id and tool. */
+	id?: unknown;
+	toolName?: unknown;
+}
+
+/** A tool call block of an assistant message. */
+interface CallBlock {
+	type?: unknown;
+	id?: string;
+	name?: string;
+	arguments?: Record<string, unknown>;
+	partialJson?: unknown;
+}
+
+/** A tool call's run: Pi's tool_execution events, the session's own or a subagent's. */
+interface ExecutionEvent {
+	toolCallId?: unknown;
+	toolName?: unknown;
+	args?: unknown;
+	partialResult?: unknown;
+	result?: unknown;
+	isError?: unknown;
+	parentToolCallId?: unknown;
+}
+
+/** An event of the subagent shown, as subagents.ts sends it out ("subagents:event"): Pi's session events over RPC. */
+interface SubagentEvent extends ExecutionEvent {
+	type?: unknown;
+	message?: { role?: string; stopReason?: string; content?: unknown };
+	assistantMessageEvent?: unknown;
 }
 
 interface EditArg {
@@ -510,6 +574,62 @@ function composeRun(code: Snapshot, streaming: boolean, output: string[] | undef
 		: { rows, focus: { from: 0, to: 0 }, wrap: true };
 }
 
+// --- Subagents ----------------------------------------------------------------------------------------------------
+
+/** How much of the end of a subagent's session file is read for its last call. */
+const SEED_BYTES = 2 * 1024 * 1024;
+
+/**
+ * The session file of a subagent of subagents.ts: ~/.pi/agent/subagents/<parent session id>/<time>_<agentId>.jsonl.
+ * background-agents.ts carries a copy of this function (sessionFileOf): change both alike.
+ */
+function subagentSessionFile(sessionId: string, agentId: string): string | undefined {
+	const dir = path.join(getAgentDir(), "subagents", sessionId);
+	try {
+		const name = readdirSync(dir).find((f) => f.endsWith(`_${agentId}.jsonl`));
+		return name ? path.join(dir, name) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** The messages in the last `bytes` of a session file, the oldest first; a line cut off at the start is left out. */
+function tailMessages(file: string, bytes: number): Array<Record<string, unknown>> {
+	let fd: number | undefined;
+	try {
+		fd = openSync(file, "r");
+		const size = fstatSync(fd).size;
+		const start = Math.max(0, size - bytes);
+		const buffer = Buffer.alloc(size - start);
+		readSync(fd, buffer, 0, buffer.length, start);
+		const lines = buffer.toString("utf8").split("\n");
+		if (start > 0) lines.shift();
+		const messages: Array<Record<string, unknown>> = [];
+		for (const line of lines) {
+			if (!line.trim()) continue;
+			try {
+				const entry = JSON.parse(line) as { type?: unknown; message?: unknown };
+				if (entry.type === "message" && entry.message && typeof entry.message === "object") {
+					messages.push(entry.message as Record<string, unknown>);
+				}
+			} catch {
+				// a line still being written
+			}
+		}
+		return messages;
+	} catch {
+		return [];
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// closed already
+			}
+		}
+	}
+}
+
 // --- Changed lines -------------------------------------------------------------------------------------------------
 
 function parsePatch(patch: string): Hunk[] {
@@ -812,15 +932,17 @@ export default function (pi: ExtensionAPI) {
 
 	let prefs = readPrefs();
 	let tuiRef: TUI | undefined;
+	let ctxRef: ExtensionContext | undefined;
 	let cwd = process.cwd();
 	let panel: ReturnType<typeof createPanel> | null = null;
 	let autoTried = false;
-	const live = new Map<string, LiveEdit>();
-	let liveSeq = 0;
-	/** The call the preview follows. */
-	let current: LiveEdit | undefined;
-	/** Changed lines per file, until the next prompt. */
-	const marks = new Map<string, Set<number>>();
+	/** The session's own calls. */
+	let main = newSource();
+	/** The subagent whose calls the preview shows instead (subagents:watch), or null. */
+	let agent: { id: string; source: Source } | null = null;
+	/** Whether each subagent still works, from subagents:state. */
+	const working = new Map<string, boolean>();
+	const shown = (): Source => agent?.source ?? main;
 	/** Bumped on every change of what the panel shows. */
 	let version = 0;
 	let viewCache: { version: number; view: View } | undefined;
@@ -842,7 +964,8 @@ export default function (pi: ExtensionAPI) {
 
 	function view(): View {
 		if (viewCache?.version === version) return viewCache.view;
-		const entry = current;
+		const src = shown();
+		const entry = src.current;
 		let result: View = { layout: { rows: [] }, streaming: false };
 		const raw = entry && !isRun(entry.tool) ? pathOf(entry) : "";
 		if (entry && isRun(entry.tool)) {
@@ -870,7 +993,7 @@ export default function (pi: ExtensionAPI) {
 							: entry.running
 								? "applying…"
 								: "queued";
-			const fileMarks = marks.get(abs);
+			const fileMarks = src.marks.get(abs);
 			if (entry.done || entry.failed || entry.stopped) {
 				entry.after ??= readSnapshot(abs);
 				result = { title: shownPath(abs), status, file: entry.after, layout: composeFile(entry.after, fileMarks, entry.done ? entry.focus : undefined), streaming: false };
@@ -883,21 +1006,21 @@ export default function (pi: ExtensionAPI) {
 						: composeWrite(entry.file, args.content, entry.streaming, fileMarks);
 				result = { title: shownPath(abs), status, file: entry.file, layout, streaming: entry.streaming };
 			}
-		} else if ([...live.values()].some((e) => e.streaming)) result.status = "writing…";
+		} else if ([...src.live.values()].some((e) => e.streaming)) result.status = "writing…";
 		viewCache = { version, view: result };
 		return result;
 	}
 
 	/** Follows the call written last that can be shown, and forgets the calls that are over and not followed. */
-	function pick(): void {
-		for (const entry of live.values()) if ((!current || entry.seq > current.seq) && ready(entry)) current = entry;
-		for (const [id, entry] of live) if (entry !== current && (entry.done || entry.failed || entry.stopped)) live.delete(id);
-		version++;
+	function pick(src: Source): void {
+		for (const entry of src.live.values()) if ((!src.current || entry.seq > src.current.seq) && ready(entry)) src.current = entry;
+		for (const [id, entry] of src.live) if (entry !== src.current && (entry.done || entry.failed || entry.stopped)) src.live.delete(id);
+		if (src === shown()) version++;
 	}
 
-	function changed(started: boolean): void {
-		pick();
-		if (!panel) return;
+	function changed(src: Source, started: boolean): void {
+		pick(src);
+		if (!panel || src !== shown()) return;
 		if (started) panel.resume();
 		panel.frame(started);
 	}
@@ -1134,7 +1257,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	/** The call has run: show the file as it is now and mark the lines it changed. */
-	function applied(entry: LiveEdit, details: unknown): void {
+	function applied(src: Source, entry: LiveEdit, details: unknown): void {
 		const raw = pathOf(entry) || liveArgs(entry).path;
 		if (!raw) return;
 		const abs = resolvePath(cwd, raw);
@@ -1145,37 +1268,40 @@ export default function (pi: ExtensionAPI) {
 		if (entry.tool === "edit" && typeof patch === "string" && patch.includes("@@")) hunks = parsePatch(patch);
 		else if (before && (before.content !== null || !before.exists) && after.content !== null) hunks = headTailHunks(before.lines, after.lines);
 		const next = new Set<number>();
-		for (const line of marks.get(abs) ?? []) {
+		for (const line of src.marks.get(abs) ?? []) {
 			const moved = remapLine(hunks, line);
 			if (moved !== undefined) next.add(moved);
 		}
 		const { added, at } = changedLines(hunks);
 		for (const line of added) next.add(line);
-		marks.set(abs, next);
+		src.marks.set(abs, next);
 		entry.done = true;
 		entry.running = false;
 		entry.streaming = false;
 		entry.after = after;
 		entry.focus = added.length > 0 ? { from: Math.min(...added) - 1, to: Math.max(...added) - 1 } : at !== undefined ? { from: at - 1, to: at - 1 } : undefined;
 		// Calls of the same file still to run see it as it is now.
-		for (const other of live.values()) {
+		for (const other of src.live.values()) {
 			if (other !== entry && !other.done && !isRun(other.tool) && other.file?.abs === abs) other.file = readSnapshot(abs);
 		}
 	}
 
-	/** The entry of a call, created with the next sequence number when it is new. */
-	function entryOf(id: string, tool: Tool, ctx: ExtensionContext, streaming: boolean): { entry: LiveEdit; started: boolean } {
-		const known = live.get(id);
+	/**
+	 * The entry of a call, created with the next sequence number when it is new. With ctx, a new call may open the
+	 * panel on its own.
+	 */
+	function entryOf(src: Source, id: string, tool: Tool, ctx: ExtensionContext | undefined, streaming: boolean): { entry: LiveEdit; started: boolean } {
+		const known = src.live.get(id);
 		if (known) return { entry: known, started: false };
-		const entry: LiveEdit = { id, tool, json: "", args: {}, parsed: true, streaming, running: false, seq: ++liveSeq };
-		live.set(id, entry);
-		autoOpen(ctx);
+		const entry: LiveEdit = { id, tool, json: "", args: {}, parsed: true, streaming, running: false, seq: ++src.seq };
+		src.live.set(id, entry);
+		if (ctx) autoOpen(ctx);
 		return { entry, started: true };
 	}
 
 	/** The call ended: applied or failed, a command or script with its output and outcome. */
-	function finish(id: string, isError: boolean, result: unknown): void {
-		const entry = live.get(id);
+	function finish(src: Source, id: string, isError: boolean, result: unknown): void {
+		const entry = src.live.get(id);
 		if (!entry || entry.done || entry.failed) return;
 		if (isRun(entry.tool)) {
 			entry.output = runOutput(entry.tool, result, isError);
@@ -1183,54 +1309,26 @@ export default function (pi: ExtensionAPI) {
 			entry.done = true;
 			entry.streaming = false;
 		} else if (isError) entry.failed = true;
-		else applied(entry, (result as { details?: unknown } | undefined)?.details);
+		else applied(src, entry, (result as { details?: unknown } | undefined)?.details);
 		entry.running = false;
-		changed(false);
-		panel?.frame(true);
+		changed(src, false);
+		if (src === shown()) panel?.frame(true);
 	}
 
-	pi.on("session_start", safe((_event, ctx) => {
-		cwd = ctx.cwd;
-		prefs = readPrefs();
-		autoTried = false;
-		live.clear();
-		marks.clear();
-		current = undefined;
-		version++;
-		if (ctx.mode !== "tui") return;
-		ctx.ui.setWidget("file-preview-probe", (tui) => {
-			tuiRef = tui;
-			return { render: () => [], invalidate() {} };
-		});
-		ctx.ui.setWidget("file-preview-probe", undefined);
-	}));
-
-	pi.on("session_shutdown", safe(() => {
-		closePanel(false);
-		live.clear();
-		marks.clear();
-		current = undefined;
-		viewCache = undefined;
-	}));
-
-	// A new prompt: the changed lines lose their marks.
-	pi.on("input", () => {
-		marks.clear();
-		version++;
-		safe(() => panel?.frame(true))();
-		return { action: "continue" as const };
-	});
-
-	// The model writes a call: its arguments arrive piece by piece, the provider's partial JSON or Pi's deltas.
-	pi.on("message_update", safe((event, ctx) => {
-		const update = event.assistantMessageEvent as unknown as { type: string; contentIndex?: number; delta?: unknown; toolCall?: unknown };
-		if (!update.type.startsWith("toolcall_")) return;
-		const content = (event.message as { content?: unknown }).content;
-		const block = (update.toolCall ?? (Array.isArray(content) ? content[update.contentIndex ?? -1] : undefined)) as
-			| { id?: string; name?: string; arguments?: Record<string, unknown>; partialJson?: unknown }
-			| undefined;
+	/** The model writes a call: its arguments arrive piece by piece, the provider's partial JSON or Pi's deltas. */
+	function onUpdate(src: Source, update: CallUpdate, content: unknown, ctx: ExtensionContext | undefined): void {
+		if (typeof update.type !== "string" || !update.type.startsWith("toolcall_")) return;
+		const index = typeof update.contentIndex === "number" ? update.contentIndex : -1;
+		// Over RPC only toolcall_start names the call; the deltas after it name the block's index.
+		const start =
+			update.type === "toolcall_start" && typeof update.id === "string" && typeof update.toolName === "string"
+				? { id: update.id, name: update.toolName }
+				: undefined;
+		const inMessage = Array.isArray(content) ? (content[index] as CallBlock | undefined) : undefined;
+		const block = ((update.toolCall as CallBlock | undefined) ?? inMessage ?? start ?? src.blocks.get(index)) as CallBlock | undefined;
 		if (!block?.id || !isTool(block.name)) return;
-		const { entry, started } = entryOf(block.id, block.name, ctx, true);
+		if (update.type === "toolcall_start") src.blocks.set(index, { id: block.id, name: block.name });
+		const { entry, started } = entryOf(src, block.id, block.name, ctx, true);
 		if (!entry.streaming) return;
 		if (update.type === "toolcall_end") {
 			entry.streaming = false;
@@ -1250,34 +1348,25 @@ export default function (pi: ExtensionAPI) {
 				entry.parsed = false;
 			} else if (!json && block.arguments) entry.args = block.arguments;
 		}
-		changed(started);
-	}));
+		changed(src, started);
+	}
 
-	// A response that broke off leaves calls that will not run.
-	pi.on("message_end", safe((event) => {
-		const message = event.message as { role?: string; stopReason?: string };
-		if (message.role !== "assistant" || (message.stopReason !== "aborted" && message.stopReason !== "error")) return;
-		for (const entry of live.values()) if (entry.streaming) entry.stopped = true;
-		changed(false);
-	}));
+	/** A response that broke off leaves calls that will not run. */
+	function onMessageEnd(src: Source, message: { role?: string; stopReason?: string } | undefined): void {
+		src.blocks.clear();
+		if (message?.role !== "assistant" || (message.stopReason !== "aborted" && message.stopReason !== "error")) return;
+		for (const entry of src.live.values()) if (entry.streaming) entry.stopped = true;
+		changed(src, false);
+	}
 
-	// Calls a codemode script makes (parentToolCallId) are left out: the panel keeps showing the script.
-	pi.on("tool_call", safe((event, ctx) => {
-		if (!isTool(event.toolName) || event.parentToolCallId) return;
-		const { entry } = entryOf(event.toolCallId, event.toolName, ctx, false);
-		entry.args = event.input as Record<string, unknown>;
-		entry.parsed = true;
-		entry.streaming = false;
-		// The file as it is right before the call runs: an earlier call may have changed it since it was read.
-		const raw = isRun(entry.tool) ? "" : liveArgs(entry).path;
-		if (raw) entry.file = readSnapshot(resolvePath(ctx.cwd, raw));
-		changed(false);
-	}));
-
-	// Also a call whose arguments did not stream (another provider, or a whole message) gets its preview here.
-	pi.on("tool_execution_start", safe((event, ctx) => {
-		if (!isTool(event.toolName) || event.parentToolCallId) return;
-		const { entry, started } = entryOf(event.toolCallId, event.toolName, ctx, false);
+	/**
+	 * A call starts to run; also one whose arguments did not stream (another provider, or a whole message) gets its
+	 * preview here. Calls a codemode script makes (parentToolCallId) are left out: the panel keeps showing the script.
+	 * reread: the file as it is right before the call runs (the session's own calls read it at tool_call).
+	 */
+	function onExecStart(src: Source, event: ExecutionEvent, ctx: ExtensionContext | undefined, reread: boolean): void {
+		if (typeof event.toolCallId !== "string" || !isTool(event.toolName) || event.parentToolCallId) return;
+		const { entry, started } = entryOf(src, event.toolCallId, event.toolName, ctx, false);
 		entry.streaming = false;
 		entry.running = true;
 		if (isRun(entry.tool)) entry.output ??= [];
@@ -1285,34 +1374,186 @@ export default function (pi: ExtensionAPI) {
 			entry.args = event.args as Record<string, unknown>;
 			entry.parsed = true;
 		}
-		changed(started);
-	}));
+		const raw = reread && !isRun(entry.tool) ? liveArgs(entry).path : "";
+		if (raw) entry.file = readSnapshot(resolvePath(cwd, raw));
+		changed(src, started);
+	}
 
-	// bash sends the tail of its output so far, codemode its nested calls.
-	pi.on("tool_execution_update", safe((event) => {
-		const entry = event.parentToolCallId ? undefined : live.get(event.toolCallId);
+	/** bash sends the tail of its output so far, codemode its nested calls. */
+	function onExecUpdate(src: Source, event: ExecutionEvent): void {
+		const entry = event.parentToolCallId || typeof event.toolCallId !== "string" ? undefined : src.live.get(event.toolCallId);
 		if (!entry || !isRun(entry.tool) || entry.done) return;
 		entry.streaming = false;
 		entry.running = true;
 		entry.output = runOutput(entry.tool, event.partialResult);
-		changed(false);
+		changed(src, false);
+	}
+
+	/** Nothing runs any more: what is still written or queued was never run. */
+	function onSettled(src: Source): void {
+		for (const entry of src.live.values()) if (!entry.done && !entry.failed && !entry.running) entry.stopped = true;
+		changed(src, false);
+		if (src === shown()) panel?.frame(true);
+	}
+
+	/**
+	 * What the preview shows at once of a subagent: the last call in its session file that the preview shows, with its
+	 * result. A call without a result runs now, or did not run when the subagent no longer works.
+	 */
+	function seed(src: Source, agentId: string): void {
+		const sessionId = ctxRef?.sessionManager.getSessionId();
+		const file = sessionId ? subagentSessionFile(sessionId, agentId) : undefined;
+		if (!file) return;
+		const messages = tailMessages(file, SEED_BYTES);
+		// Results follow their call in the file: going back from the end, they come first.
+		const results = new Map<string, Record<string, unknown>>();
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i];
+			if (message.role === "toolResult" && typeof message.toolCallId === "string") {
+				results.set(message.toolCallId, message);
+				continue;
+			}
+			if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+			const calls = (message.content as CallBlock[]).filter((b) => b?.type === "toolCall" && typeof b.id === "string" && isTool(b.name));
+			const call = calls.at(-1);
+			if (!call?.id || !call.name) continue;
+			const { entry } = entryOf(src, call.id, call.name, undefined, false);
+			entry.args = call.arguments ?? {};
+			entry.parsed = true;
+			const result = results.get(call.id);
+			if (result) return finish(src, call.id, result.isError === true, result);
+			if (working.get(agentId) === false) entry.stopped = true;
+			else {
+				entry.running = true;
+				if (isRun(entry.tool)) entry.output = [];
+			}
+			return changed(src, false);
+		}
+	}
+
+	pi.on("session_start", safe((_event, ctx) => {
+		ctxRef = ctx;
+		cwd = ctx.cwd;
+		prefs = readPrefs();
+		autoTried = false;
+		main = newSource();
+		agent = null;
+		version++;
+		if (ctx.mode !== "tui") return;
+		ctx.ui.setWidget("file-preview-probe", (tui) => {
+			tuiRef = tui;
+			return { render: () => [], invalidate() {} };
+		});
+		ctx.ui.setWidget("file-preview-probe", undefined);
+	}));
+
+	pi.on("session_shutdown", safe(() => {
+		closePanel(false);
+		main = newSource();
+		agent = null;
+		ctxRef = undefined;
+		viewCache = undefined;
+	}));
+
+	// A new prompt: the changed lines lose their marks. While a subagent is shown, the prompt goes to it.
+	pi.on("input", () => {
+		if (!agent) main.marks.clear();
+		version++;
+		safe(() => panel?.frame(true))();
+		return { action: "continue" as const };
+	});
+
+	pi.on("message_update", safe((event, ctx) => {
+		onUpdate(main, event.assistantMessageEvent as unknown as CallUpdate, (event.message as { content?: unknown }).content, ctx);
+	}));
+
+	pi.on("message_end", safe((event) => {
+		onMessageEnd(main, event.message as { role?: string; stopReason?: string });
+	}));
+
+	// Calls a codemode script makes (parentToolCallId) are left out: the panel keeps showing the script.
+	pi.on("tool_call", safe((event, ctx) => {
+		if (!isTool(event.toolName) || event.parentToolCallId) return;
+		const { entry } = entryOf(main, event.toolCallId, event.toolName, ctx, false);
+		entry.args = event.input as Record<string, unknown>;
+		entry.parsed = true;
+		entry.streaming = false;
+		// The file as it is right before the call runs: an earlier call may have changed it since it was read.
+		const raw = isRun(entry.tool) ? "" : liveArgs(entry).path;
+		if (raw) entry.file = readSnapshot(resolvePath(ctx.cwd, raw));
+		changed(main, false);
+	}));
+
+	pi.on("tool_execution_start", safe((event, ctx) => {
+		onExecStart(main, event, ctx, false);
+	}));
+
+	pi.on("tool_execution_update", safe((event) => {
+		onExecUpdate(main, event);
 	}));
 
 	pi.on("tool_result", safe((event) => {
 		if (!isTool(event.toolName) || event.parentToolCallId) return;
 		const { content, details, structuredContent } = event;
-		finish(event.toolCallId, event.isError, { content, details, structuredContent });
+		finish(main, event.toolCallId, event.isError, { content, details, structuredContent });
 	}));
 
 	pi.on("tool_execution_end", safe((event) => {
-		if (!event.parentToolCallId) finish(event.toolCallId, event.isError, event.result);
+		if (!event.parentToolCallId) finish(main, event.toolCallId, event.isError, event.result);
 	}));
 
-	// Nothing runs any more: what is still written or queued was never run.
 	pi.on("agent_settled", safe(() => {
-		for (const entry of live.values()) if (!entry.done && !entry.failed && !entry.running) entry.stopped = true;
-		changed(false);
+		onSettled(main);
+	}));
+
+	// The subagent whose events are watched is the one shown in place of the conversation: the preview shows its calls
+	// until the watch ends, and the session's own calls again after it.
+	pi.events.on("subagents:watch", safe((data: unknown) => {
+		const id = typeof data === "string" ? data : null;
+		if ((agent?.id ?? null) === id) return;
+		agent = id === null ? null : { id, source: newSource() };
+		if (agent) seed(agent.source, agent.id);
+		version++;
+		panel?.resume();
 		panel?.frame(true);
+	}));
+
+	pi.events.on("subagents:event", safe((data: unknown) => {
+		const { agentId, event } = (data ?? {}) as { agentId?: unknown; event?: SubagentEvent };
+		const current = agent;
+		if (!current || agentId !== current.id || !event || typeof event !== "object") return;
+		const src = current.source;
+		switch (event.type) {
+			case "message_start":
+				src.blocks.clear();
+				// The subagent's next prompt: its changed lines lose their marks, as the session's do at the user's.
+				if (event.message?.role === "user") {
+					src.marks.clear();
+					changed(src, false);
+				}
+				return;
+			case "message_update":
+				return onUpdate(src, (event.assistantMessageEvent ?? {}) as CallUpdate, event.message?.content, ctxRef);
+			case "message_end":
+				return onMessageEnd(src, event.message);
+			case "tool_execution_start":
+				return onExecStart(src, event, ctxRef, true);
+			case "tool_execution_update":
+				return onExecUpdate(src, event);
+			case "tool_execution_end":
+				if (!event.parentToolCallId && typeof event.toolCallId === "string") finish(src, event.toolCallId, event.isError === true, event.result);
+				return;
+			case "agent_end":
+				return onSettled(src);
+		}
+	}));
+
+	pi.events.on("subagents:state", safe((data: unknown) => {
+		if (!Array.isArray(data)) return;
+		working.clear();
+		for (const v of data as Array<{ agentId?: unknown; status?: unknown } | null>) {
+			if (typeof v?.agentId === "string") working.set(v.agentId, v.status === "running");
+		}
 	}));
 
 	pi.registerShortcut("alt+g", {

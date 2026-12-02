@@ -1609,6 +1609,10 @@ Claude Code, the prompt writes to the agent shown, and Esc interrupts it.
   [file preview](#file-preview) too. The panel shows the name of the agent or of
   `main` in bold, whichever conversation is shown; ↓ Enter (`main`) shows the
   conversation again, at the scroll position it had.
+- While the agent shown works and waits for nothing, the prompt's top border
+  shows the working spinner, as it does while the session itself works; when
+  the session works too, the session's own spinner stands there. The
+  [file preview](#file-preview) shows the agent's calls meanwhile.
 - While an agent is shown, the prompt writes to it. A working agent reads
   the message after its current step; until then it stands under the
   transcript as not read yet. A finished agent starts again with it and
@@ -1755,6 +1759,11 @@ the call, and `✕`.
   panel. Commands you run with `!` are not shown.
 - It always shows the call written last: an edit of another file switches to
   it, a `bash` call to the command, the next edit back to the file.
+- While the [agent panel](#background-agents) shows a subagent in place of
+  the conversation, the preview shows that agent's calls instead: at once the
+  last of them, from its session file, with its result, then the calls it
+  writes and runs, as they come. ↓ Enter on `main` brings back the session's
+  own. The agent's changed lines keep their bar until its next prompt.
 - Other extensions can have their own command tools shown the same way: they
   add an entry to a `Map` on `globalThis[Symbol.for("pi.file-preview.tools")]`,
   creating it when missing, with the argument holding the command, its

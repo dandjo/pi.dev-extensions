@@ -19,6 +19,8 @@
  * - Opening an agent shows its transcript in place of the conversation above the prompt, as Claude Code does; the
  *   panel shows the name of the agent shown in bold. The view follows the end while the agent works and scrolls like
  *   the conversation (wheel, PgUp PgDn).
+ * - While the agent shown works and waits for nothing, the prompt's top border shows the working spinner as Pi shows it
+ *   while the session works; whenever the session itself works, Pi's own spinner is shown there instead.
  * - The transcript is drawn as Pi draws the conversation, with Pi's own components (UserMessageComponent,
  *   AssistantMessageComponent, ToolExecutionComponent) and the settings that shape them (hideThinkingBlock,
  *   outputPad, codeBlockIndent, images). A tool call is drawn with the renderers Pi resolves for that tool in the
@@ -82,6 +84,7 @@ import {
 	type Component,
 	isViewportTUI,
 	Key,
+	Loader,
 	matchesKey,
 	type TUI,
 	type TuiMouseEvent,
@@ -216,6 +219,10 @@ function compact(n: number): string {
 
 // --- Transcript -----------------------------------------------------------------------------------------------------------
 
+/**
+ * The session file of a subagent: ~/.pi/agent/subagents/<parent session id>/<time>_<agentId>.jsonl. file-preview.ts
+ * carries a copy of this function (subagentSessionFile): change both alike.
+ */
 function sessionFileOf(sessionId: string, agentId: string): string | undefined {
 	const dir = path.join(SESSIONS_ROOT, sessionId);
 	try {
@@ -747,6 +754,40 @@ interface SubagentView {
 	error?: string;
 }
 
+/** The message beside the spinner, Pi's own while the session works. */
+const WORKING_MESSAGE = "Working";
+
+/**
+ * The working spinner in the prompt's top border for the agent shown. Pi draws its own there while the session works,
+ * a WorkingStatusIndicator, which Pi does not export: renderInBorder and renderSpinnerInBorder are those of Pi's
+ * StatusIndicator. It turns only while it is drawn: Pi's own spinner in the border stops it, and it turns again once
+ * that one is gone.
+ */
+class AgentWorking extends Loader {
+	private turning = true;
+
+	renderInBorder(width: number): string {
+		const line = super.render(width + 2)[1] ?? "";
+		return truncateToWidth(line.startsWith(" ") ? line.slice(1).trimEnd() : line.trimEnd(), width, "");
+	}
+
+	renderSpinnerInBorder(width: number): string {
+		return truncateToWidth(this.getRenderedIndicator(), width, "");
+	}
+
+	turn(on: boolean): void {
+		if (on === this.turning) return;
+		this.turning = on;
+		if (on) this.start();
+		else this.stop();
+	}
+
+	dispose(): void {
+		this.turning = false;
+		this.stop();
+	}
+}
+
 export default function (pi: ExtensionAPI) {
 	if (process.env.PI_SUBAGENT_DEPTH) return;
 
@@ -767,6 +808,10 @@ export default function (pi: ExtensionAPI) {
 	let widgetShown = false;
 	let widgetTui: TUI | null = null;
 	let editorTui: TUI | null = null;
+	/** The prompt editor, whose border colour the spinner takes. */
+	let promptEditor: CustomEditor | null = null;
+	/** The spinner while the agent shown works, else null. */
+	let agentWorking: AgentWorking | null = null;
 	let ticker: NodeJS.Timeout | null = null;
 	/** What was written to an agent from its transcript and is not in its session file yet, by agentId. */
 	const sent = new Map<string, { text: string; after: number; at: number }[]>();
@@ -862,6 +907,22 @@ export default function (pi: ExtensionAPI) {
 		} else if (!show && ticker) {
 			clearInterval(ticker);
 			ticker = null;
+		}
+		syncWorking();
+	}
+
+	/** Starts the spinner when the agent shown works and waits for nothing, and ends it when that is over. */
+	function syncWorking(): void {
+		const row = swap ? rows.get(swap.agentId) : undefined;
+		const tui = editorTui;
+		const want = row?.status === "running" && !row.waiting && tui !== null && promptEditor !== null;
+		if (want && !agentWorking && tui) {
+			const color = (text: string) => (promptEditor ? promptEditor.borderColor(text) : text);
+			agentWorking = new AgentWorking(tui, color, color, WORKING_MESSAGE);
+		} else if (!want && agentWorking) {
+			agentWorking.dispose();
+			agentWorking = null;
+			tui?.requestRender();
 		}
 	}
 
@@ -1139,6 +1200,22 @@ export default function (pi: ExtensionAPI) {
 		) {
 			super(tui, theme, kb, { embedWorkingStatus: true });
 			editorTui = tui;
+			promptEditor = this;
+		}
+
+		/** The agent's spinner in the border while it works and the session itself shows none there. */
+		protected renderTopBorder(width: number, hiddenLineCount: number): string {
+			const self = this as unknown as { workingStatusIndicator?: unknown };
+			const spinner = agentWorking;
+			const drawn = spinner !== null && self.workingStatusIndicator === undefined && this.embedWorkingStatus;
+			spinner?.turn(drawn);
+			if (!drawn) return super.renderTopBorder(width, hiddenLineCount);
+			self.workingStatusIndicator = spinner;
+			try {
+				return super.renderTopBorder(width, hiddenLineCount);
+			} finally {
+				self.workingStatusIndicator = undefined;
+			}
 		}
 
 		handleInput(data: string): void {
@@ -1617,6 +1694,9 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", () => {
 		showMain();
+		agentWorking?.dispose();
+		agentWorking = null;
+		promptEditor = null;
 		if (ticker) clearInterval(ticker);
 		ticker = null;
 		if (ctx?.mode === "tui") ctx.ui.setEditorComponent(undefined);
