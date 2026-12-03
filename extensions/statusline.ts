@@ -4,7 +4,9 @@
  *
  * Line 1: [model · thinking level]  📂 working dir  🌿 git branch
  * Line 2: context-window usage bar with the tokens in context; the session's input tokens (cache reads and writes
- *   included, as they are billed) with the part not read from the cache, its output tokens, and its cost
+ *   included, as they are billed) with the part not read from the cache, its output tokens, and its cost, summed as
+ *   Pi's own footer sums them: the requests on all branches of the session, and the usage tool results, compactions,
+ *   branch summaries, and extensions (pi.appendUsage, e.g. a background subagent's) record
  * Then: the rows other extensions add as sections (claude-usage.ts: the Claude subscription limits)
  * Last line (optional): statuses other extensions set via ctx.ui.setStatus()
  * Prompt: the session name at the right end of the prompt's top border, as Claude Code shows it, and the elapsed
@@ -19,7 +21,6 @@
  * ({ key }); the extension that set the status decides what happens (scheduled-tasks.ts opens its task manager).
  */
 
-import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { CustomEditor, type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
 import { type TuiMouseEvent, type TuiMouseEventResult, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import * as os from "node:os";
@@ -171,20 +172,27 @@ export default function (pi: ExtensionAPI) {
 				  }
 				| undefined;
 			const sessionTotals = () => {
+				// Every new entry moves the leaf, so the leaf stands for the entries.
 				const key = `${ctx.sessionManager.getLeafId()}|${ctx.model?.provider}/${ctx.model?.id}`;
 				if (totals?.key === key && Date.now() - totals.at < TICK_MS) return totals;
 				let cost = 0;
 				let input = 0;
 				let fresh = 0;
 				let output = 0;
-				for (const e of ctx.sessionManager.getBranch()) {
-					if (e.type === "message" && e.message.role === "assistant") {
-						const u = (e.message as AssistantMessage).usage;
-						cost += u.cost.total;
-						input += u.input + u.cacheRead + u.cacheWrite;
-						fresh += u.input + u.cacheWrite;
-						output += u.output;
-					}
+				for (const e of ctx.sessionManager.getEntries()) {
+					const u =
+						e.type === "message"
+							? e.message.role === "assistant" || e.message.role === "toolResult"
+								? e.message.usage
+								: undefined
+							: e.type === "usage" || e.type === "compaction" || e.type === "branch_summary"
+								? e.usage
+								: undefined;
+					if (!u) continue;
+					cost += u.cost.total;
+					input += u.input + u.cacheRead + u.cacheWrite;
+					fresh += u.input + u.cacheWrite;
+					output += u.output;
 				}
 				totals = { key, at: Date.now(), cost, input, fresh, output, usage: ctx.getContextUsage() };
 				return totals;

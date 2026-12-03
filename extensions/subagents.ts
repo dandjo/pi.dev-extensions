@@ -69,6 +69,11 @@
  *   "Took …"; the colour of the tool box shows the state. A background agent's report arrives as an [agent] block, as
  *   Pi draws [skill] and [compaction]. The tool's renderers are also registered through pi.registerToolRenderer, since
  *   Pi redraws the conversation on /reload before session_start registers the tool again.
+ * - Cost: a run's tokens and cost count its own requests and the usage its process reports besides: a tool's own model
+ *   calls (a nested agent call, web_fetch's answer), a compaction, and what its own subagents record. A foreground
+ *   run's agent call carries them as its result's usage; any other run (in the background, after a message, on its
+ *   own) and an agent call that fails record them in this session with pi.appendUsage (Pi 1.8.0 and later), one entry
+ *   of kind "subagent" per model, so the session's totals count them.
  * - Subagent sessions live in ~/.pi/agent/subagents/<parent session id>/ and are removed after 30 days.
  * - /agents lists the agent types and this session's subagents; /agents stop <id> stops a background one.
  *
@@ -263,6 +268,8 @@ interface Meta {
 interface Run {
 	details: RunDetails;
 	usage: Usage;
+	/** The same usage by the model that used it ("provider/model"); set with the first usage. */
+	parts?: Map<string, Usage>;
 	origin: NonNullable<RunDetails["origin"]>;
 	lastText: string;
 	lastError?: string;
@@ -316,6 +323,8 @@ interface ChildHooks {
 	closed: (child: Child) => void;
 	/** Any other event of the subagent, before the run looks at it. */
 	event: (child: Child, event: { type?: unknown }) => void;
+	/** Usage the subagent reported while no run of it was open here, such as its own subagent's after its report. */
+	usage: (child: Child, model: string, usage: Partial<Usage>) => void;
 }
 
 interface Running {
@@ -984,6 +993,38 @@ function emptyUsage(): Usage {
 	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 }
 
+/** Adds usage to the run's total, its figures, and the part of the model that used it ("provider/model"). */
+function charge(run: Run, model: string, usage: Partial<Usage> | undefined): void {
+	if (!usage) return;
+	addUsage(run.usage, usage);
+	run.details.tokens = run.usage.totalTokens;
+	run.details.cost = run.usage.cost.total;
+	run.parts ??= new Map();
+	let part = run.parts.get(model);
+	if (!part) run.parts.set(model, (part = emptyUsage()));
+	addUsage(part, usage);
+}
+
+/**
+ * Usage a subagent's event reports besides its own requests, with the model it belongs to ("provider/model"; `model`,
+ * the subagent's, where the event names none): a tool result's (a nested agent call's run, web_fetch's answer), a
+ * usage entry its session records (its own subagents' runs), and a compaction's.
+ */
+function otherUsage(event: any, model: string): { model: string; usage: Partial<Usage> } | undefined {
+	if (event.type === "message_end" && event.message?.role === "toolResult" && event.message.usage) {
+		const by = event.message.details?.model;
+		return { model: typeof by === "string" && by.includes("/") ? by : model, usage: event.message.usage };
+	}
+	if (event.type === "entry_appended" && event.entry?.type === "usage" && event.entry.usage) {
+		const { provider, model: id, usage } = event.entry;
+		return { model: typeof provider === "string" && typeof id === "string" ? `${provider}/${id}` : model, usage };
+	}
+	if (event.type === "compaction_end" && !event.aborted && event.result?.usage) {
+		return { model, usage: event.result.usage };
+	}
+	return undefined;
+}
+
 function addUsage(total: Usage, usage: Partial<Usage> | undefined): void {
 	if (!usage) return;
 	total.input += usage.input ?? 0;
@@ -1025,6 +1066,7 @@ function formatDuration(ms: number): string {
 interface RunResult {
 	details: RunDetails;
 	usage: Usage;
+	parts?: Run["parts"];
 	origin: Run["origin"];
 	userMessages: string[];
 }
@@ -1151,7 +1193,7 @@ function settle(child: Child, how: "settled" | "rejected" | "stopped" | "abandon
 	} else {
 		details.status = "completed";
 	}
-	run.finish({ details, usage: run.usage, origin: run.origin, userMessages: run.userMessages });
+	run.finish({ details, usage: run.usage, parts: run.parts, origin: run.origin, userMessages: run.userMessages });
 }
 
 /** Ends the process: orderly through its closed stdin, and with signals when it does not go. */
@@ -1205,9 +1247,14 @@ function record(child: Child, line: string, hooks: ChildHooks): void {
 	hooks.event(child, event);
 	if (event.type === "agent_start" && !child.run && !child.ending) hooks.selfRun(child);
 	const run = child.run;
+	const other = otherUsage(event, run?.details.model ?? child.meta.model);
+	if (other && !run) hooks.usage(child, other.model, other.usage);
 	if (!run) return;
 	const details = run.details;
-	if (event.type === "agent_start") {
+	if (other) {
+		charge(run, other.model, other.usage);
+		progress(run);
+	} else if (event.type === "agent_start") {
 		// An instruction reached an interrupted subagent.
 		if (details.waiting === "instruction") {
 			details.waiting = undefined;
@@ -1227,10 +1274,8 @@ function record(child: Child, line: string, hooks: ChildHooks): void {
 	} else if (event.type === "message_end" && event.message?.role === "assistant") {
 		const message = event.message;
 		details.turns++;
-		addUsage(run.usage, message.usage);
-		details.tokens = run.usage.totalTokens;
-		details.cost = run.usage.cost.total;
 		if (typeof message.model === "string" && message.model) details.model = `${message.provider ?? child.meta.model.split("/")[0]}/${message.model}`;
+		charge(run, details.model, message.usage);
 		const text = (message.content ?? [])
 			.filter((part: any) => part.type === "text")
 			.map((part: any) => part.text ?? "")
@@ -1807,7 +1852,30 @@ export default function (pi: ExtensionAPI) {
 			if (!active || watching !== child.meta.agentId || !LIVE_EVENTS.has(String(event.type))) return;
 			pi.events.emit("subagents:event", { agentId: child.meta.agentId, event });
 		},
+		usage: (child, model, usage) => {
+			const part = emptyUsage();
+			addUsage(part, usage);
+			bill(new Map([[model, part]]), `${child.meta.type} ${child.meta.agentId}`);
+		},
 	};
+
+	/**
+	 * Records usage no agent call carries into this session (pi.appendUsage, Pi 1.8.0 and later), one entry per model,
+	 * so the session's totals count it. An older Pi records nothing.
+	 */
+	function bill(parts: Map<string, Usage> | undefined, note: string): void {
+		if (!active || !parts || typeof pi.appendUsage !== "function") return;
+		for (const [model, usage] of parts) {
+			if (usage.totalTokens === 0 && usage.cost.total === 0) continue;
+			const slash = model.indexOf("/");
+			const provider = model.slice(0, slash);
+			try {
+				pi.appendUsage({ kind: "subagent", provider, model: model.slice(slash + 1), usage, note });
+			} catch {
+				// the runtime is going away
+			}
+		}
+	}
 
 	/**
 	 * Opens a run on `child` and follows it: it is listed as running until it ends, then as finished, and the process
@@ -1864,6 +1932,7 @@ export default function (pi: ExtensionAPI) {
 	function deliver(result: RunResult): void {
 		if (!active) return;
 		const { details, origin } = result;
+		bill(result.parts, `${details.type} ${details.agentId}`);
 		if (origin === "task") {
 			pi.sendMessage({ customType: "subagent", content: report(details, "background"), display: true, details }, { triggerTurn: true, deliverAs: "followUp" });
 		} else {
@@ -2172,9 +2241,13 @@ export default function (pi: ExtensionAPI) {
 					details: result.details,
 					usage: result.usage,
 				};
-				if (result.details.status === "aborted") throw new Error(result.details.error ?? "The subagent was stopped.");
-				if (result.details.status === "failed" && !result.details.output) {
-					throw new Error(`Agent terminated early: ${result.details.error ?? "unknown error"}`);
+				const { details } = result;
+				const failed = details.status === "aborted" || (details.status === "failed" && !details.output);
+				// A failed agent call carries no usage: the session records it.
+				if (failed) bill(result.parts, `${details.type} ${details.agentId}`);
+				if (details.status === "aborted") throw new Error(details.error ?? "The subagent was stopped.");
+				if (details.status === "failed" && !details.output) {
+					throw new Error(`Agent terminated early: ${details.error ?? "unknown error"}`);
 				}
 				return out;
 			},

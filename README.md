@@ -379,7 +379,12 @@ and `▼` the output, thinking included. In brackets stands the input not read
 from the cache, the part that costs: a cache read is billed at a tenth of the
 input price, a cache write at 1.25 times it. On Claude nearly all of it is
 cache writes, so they count there with the uncached input. The cost covers
-input and output. All of them follow the session's current branch.
+input and output. All of them count as Pi's own footer and `/session` do:
+every request on all branches of the session, and the usage that tool
+results, compactions, branch summaries, and extensions record with
+`pi.appendUsage` (Pi 1.8.0 and later), such as a background subagent's run, a
+side question of [btw](#btw), or the request of
+[session-title](#session-title).
 
 The session name stands in the line above the prompt, as in Claude Code's
 prompt box, set in from the right end as far as Pi sets in the working status
@@ -1173,6 +1178,8 @@ background while the agent works.
   mode skip them.
 - The prompt, cut at 4,000 characters, goes only to the provider of the
   current model.
+- The request's usage goes into the session as an entry of kind
+  `session-title` (Pi 1.8.0 and later), so the session's totals count it.
 
 ## tmux-tab-activity
 
@@ -1497,6 +1504,14 @@ interrupt it, and answer its questions, and it stays alive after its report.
   tool box shows the state. A background agent's report arrives as an
   `[agent]` block, as Pi shows `[skill]` and `[compaction]`: its first line,
   and the whole report on Ctrl+O or a click.
+- A subagent's tokens and cost include what its process reports besides its
+  own requests: a tool's own model calls (a nested `agent` call, the answer
+  of `web_fetch`), a compaction, and its own subagents. A foreground
+  subagent's `agent` call carries them as its usage. Any other run (in the
+  background, after a message, on its own) and a failed `agent` call record
+  them in the session with `pi.appendUsage` (Pi 1.8.0 and later), one entry
+  of kind `subagent` per model, so the [status line](#statusline) and
+  `/session` count them.
 - A subagent runs as Pi in RPC mode and stays alive after its report: five
   minutes without work, three idle ones at most, the one used longest ago
   ending first. A `resume` or a message then continues it at once; later it
@@ -1690,7 +1705,8 @@ without adding anything to it, like Claude Code's
   request with its own system prompt as a one-off Claude Code query.
 - Every question sends the conversation to the session's provider again,
   without reusing its prompt cache, so it costs input tokens in proportion to
-  the session's length.
+  the session's length. Its usage goes into the session as an entry of kind
+  `btw` (Pi 1.8.0 and later), so the session's totals count it.
 - Side questions from the Claude app arrive through
   [claude-remote-control](#claude-remote-control) (`btw:ask` on the event bus)
   and are answered the same way, with the app's own earlier side questions;

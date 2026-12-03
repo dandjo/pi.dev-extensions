@@ -14,9 +14,11 @@
  * - Side questions from the Claude app (claude-remote-control.ts) come as "btw:ask" on the event bus, with the app's
  *   own earlier side questions; they are answered the same way, and neither they nor their answers join the thread
  *   of the terminal.
+ * - A side question's usage goes into the session as an entry of kind "btw" (pi.appendUsage, Pi 1.8.0 and later), so
+ *   the session's totals count it; the conversation does not see it.
  */
 
-import { type Message, uuidv7 } from "@earendil-works/pi-ai";
+import { type Api, type AssistantMessage, type Message, type Model, uuidv7 } from "@earendil-works/pi-ai";
 import {
 	buildSessionContext,
 	convertToLlm,
@@ -154,6 +156,17 @@ export default function (pi: ExtensionAPI) {
 
 	let ctxRef: ExtensionContext | null = null;
 
+	/** Records the usage of a reply in the session; an older Pi, or a session gone meanwhile, records nothing. */
+	function recordUsage(model: Model<Api>, reply: AssistantMessage): void {
+		const usage = reply.usage;
+		if (typeof pi.appendUsage !== "function" || !(usage?.totalTokens || usage?.cost.total)) return;
+		try {
+			pi.appendUsage({ kind: "btw", provider: model.provider, model: model.id, usage });
+		} catch {
+			// the session was replaced or reloaded meanwhile
+		}
+	}
+
 	async function answer(ctx: ExtensionContext, exchange: Exchange, earlier: Exchange[], cancel?: AbortSignal): Promise<void> {
 		const model = ctx.model;
 		if (!model) {
@@ -198,6 +211,7 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 			const reply = await stream.result();
+			recordUsage(model, reply);
 			if (reply.stopReason === "error" || reply.stopReason === "aborted") {
 				exchange.error = reply.errorMessage ?? (reply.stopReason === "aborted" ? "Cancelled." : "The request failed.");
 			} else {

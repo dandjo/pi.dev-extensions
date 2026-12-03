@@ -60,6 +60,7 @@ import {
 	getAgentDir,
 	getMarkdownTheme,
 	getShellConfig,
+	SHELL_COMMAND_ENV_VAR,
 	type Theme,
 	truncateHead,
 	truncateTail,
@@ -1127,7 +1128,8 @@ const commandTokens = new Map<string, string>();
 
 /**
  * Runs a token command in the shell Pi runs apiKey commands in, /bin/sh, on Windows the bash of getShellConfig()
- * (Git Bash), and returns its trimmed output.
+ * (Git Bash), and returns its trimmed output. That bash takes the command the way getShellConfig() says: after its
+ * arguments, on stdin, or in the environment variable SHELL_COMMAND_ENV_VAR (Pi 1.8.0 and later, for Git Bash).
  */
 function runTokenCommand(command: string, what: string, signal: AbortSignal | undefined): Promise<string> {
 	return new Promise((resolve, reject) => {
@@ -1135,18 +1137,22 @@ function runTokenCommand(command: string, what: string, signal: AbortSignal | un
 		let file = "/bin/sh";
 		let args = ["-c", command];
 		let viaStdin = false;
+		let env: NodeJS.ProcessEnv | undefined;
 		if (process.platform === "win32") {
 			try {
 				const shell = getShellConfig();
-				viaStdin = shell.commandTransport === "stdin";
+				const transport = shell.commandTransport ?? "argv";
+				viaStdin = transport === "stdin";
 				file = shell.shell;
-				args = viaStdin ? shell.args : [...shell.args, command];
+				args = transport === "argv" ? [...shell.args, command] : shell.args;
+				if (transport === "env") env = { ...process.env, [SHELL_COMMAND_ENV_VAR]: command };
 			} catch (error) {
 				fail(`cannot run (${error instanceof Error ? error.message : String(error)})`);
 				return;
 			}
 		}
 		const child = spawn(file, args, {
+			env,
 			stdio: [viaStdin ? "pipe" : "ignore", "pipe", "ignore"],
 			timeout: TOKEN_COMMAND_TIMEOUT_MS,
 			signal,

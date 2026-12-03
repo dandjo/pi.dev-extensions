@@ -7,6 +7,9 @@
  *
  * A name set with /name or --name is never replaced. Each session gets one attempt; /name sets or changes the name
  * by hand. Print and JSON mode are skipped, since nothing shows the name there.
+ *
+ * The request's usage goes into the session as an entry of kind "session-title" (pi.appendUsage, Pi 1.8.0 and later),
+ * so the session's totals count it; the conversation does not see it.
  */
 
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -166,6 +169,17 @@ export default function (pi: ExtensionAPI) {
 	let controller: AbortController | null = null;
 	let failureShown = false;
 
+	/** Records the usage of a reply in the session; an older Pi, or a session gone meanwhile, records nothing. */
+	const recordUsage = (model: Model<Api>, reply: AssistantMessage) => {
+		const usage = reply.usage;
+		if (typeof pi.appendUsage !== "function" || !(usage?.totalTokens || usage?.cost.total)) return;
+		try {
+			pi.appendUsage({ kind: "session-title", provider: model.provider, model: model.id, usage });
+		} catch {
+			// the session was replaced or reloaded meanwhile
+		}
+	};
+
 	pi.on("before_agent_start", (event, ctx) => {
 		if (event.messageType !== "user" || !ctx.hasUI || pi.getSessionName()) return;
 		const sessionId = ctx.sessionManager.getSessionId();
@@ -184,6 +198,7 @@ export default function (pi: ExtensionAPI) {
 				maxTokens: 100,
 				signal: own.signal,
 			});
+			recordUsage(model, reply);
 			if (reply.stopReason === "error") throw new Error(`${modelLabel(model)}: ${reply.errorMessage ?? "unknown error"}`);
 			const title = cleanTitle(replyText(reply));
 			if (own.signal.aborted || !title || pi.getSessionName()) return;
