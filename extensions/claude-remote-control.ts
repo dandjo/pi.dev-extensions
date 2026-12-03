@@ -51,7 +51,8 @@
  *   source whose plan applies to the current model). They
  *   go to the app as Claude Code forwards its rate limits: a rate_limit_event and rate_limit_info in the worker
  *   metadata, at connect and whenever they change. The usage card asks for get_usage; the answer carries Pi's totals of
- *   the session (tokens and cost per model, time, lines changed by edit) and the plan's windows.
+ *   the session as /session counts them (tokens and cost per model, time, lines changed by edit) and the plan's
+ *   windows.
  * - The bridge bundle needs two repairs (patchBridge): its User-Agent names the SDK package version, which the server
  *   takes for an old Claude Code and refuses newer models for, and attachBridgeSession does not pass the effort
  *   handler, the context usage handler, the shared control answers (get_usage) or the initialize state on.
@@ -102,7 +103,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, ImageContent, Model, TextContent, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ImageContent, Model, TextContent, ToolResultMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
 import {
 	type CompactionEntry,
 	estimateTokens,
@@ -123,6 +124,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const API_BASE_URL = "https://api.anthropic.com";
 const APP_URL = "https://claude.ai";
 const HTTP_TIMEOUT_MS = 10_000;
+/** The usage card's row for usage that names no model (tool results, compactions), as /session calls it. */
+const TOOLS_ROW = "Tools/summaries";
 const SHUTDOWN_TIMEOUT_MS = 1_500;
 /** Refresh the worker credential this long before it expires (Claude Code's token_refresh_buffer_ms). */
 const TOKEN_REFRESH_BUFFER_MS = 300_000;
@@ -2346,7 +2349,13 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	/** The session part of the get_usage reply: Pi's totals over the current branch, which /new starts afresh. */
+	/**
+	 * The session part of the get_usage reply: Pi's totals as its footer and /session count them, which /new
+	 * starts afresh: the requests on all branches of the session, and the usage that tool results, compactions,
+	 * branch summaries, and extensions (pi.appendUsage, e.g. a background subagent's) record. A row per model;
+	 * usage that names none (tool results, compactions, branch summaries) goes into a row "Tools/summaries", as
+	 * /session lists it.
+	 */
 	function sessionUsage(): Json {
 		interface ModelTotals {
 			inputTokens: number;
@@ -2364,33 +2373,42 @@ export default function (pi: ExtensionAPI) {
 		let added = 0;
 		let removed = 0;
 		let startedAt: number | undefined;
-		for (const entry of ctx?.sessionManager.getBranch() ?? []) {
+		/** Adds usage to the row of `model`; provider, where known, gives the row its context window and limit. */
+		const count = (model: string, usage: Usage, provider?: string) => {
+			const known = provider ? ctx?.modelRegistry.find(provider, model) : undefined;
+			const row = (models[model] ??= {
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadInputTokens: 0,
+				cacheCreationInputTokens: 0,
+				webSearchRequests: 0,
+				costUSD: 0,
+				contextWindow: known?.contextWindow ?? 0,
+				maxOutputTokens: known?.maxTokens ?? 0,
+			});
+			row.inputTokens += usage.input;
+			row.outputTokens += usage.output;
+			row.cacheReadInputTokens += usage.cacheRead;
+			row.cacheCreationInputTokens += usage.cacheWrite;
+			row.costUSD += usage.cost.total;
+			cost += usage.cost.total;
+		};
+		for (const entry of ctx?.sessionManager.getEntries() ?? []) {
+			if (entry.type === "usage") count(entry.model, entry.usage, entry.provider);
+			else if (entry.type === "compaction" || entry.type === "branch_summary") {
+				if (entry.usage) count(TOOLS_ROW, entry.usage);
+			}
 			if (entry.type !== "message") continue;
 			const message = entry.message;
 			const timestamp = (message as { timestamp?: unknown }).timestamp;
 			if (startedAt === undefined && typeof timestamp === "number") startedAt = timestamp;
 			if (message.role === "assistant") {
 				const m = message as AssistantMessage;
-				const known = ctx?.modelRegistry.find(m.provider, m.model);
-				const row = (models[m.model] ??= {
-					inputTokens: 0,
-					outputTokens: 0,
-					cacheReadInputTokens: 0,
-					cacheCreationInputTokens: 0,
-					webSearchRequests: 0,
-					costUSD: 0,
-					contextWindow: known?.contextWindow ?? 0,
-					maxOutputTokens: known?.maxTokens ?? 0,
-				});
-				row.inputTokens += m.usage.input;
-				row.outputTokens += m.usage.output;
-				row.cacheReadInputTokens += m.usage.cacheRead;
-				row.cacheCreationInputTokens += m.usage.cacheWrite;
-				row.costUSD += m.usage.cost.total;
-				cost += m.usage.cost.total;
+				count(m.model, m.usage, m.provider);
 				apiMs += m.durationMs ?? 0;
 			} else if (message.role === "toolResult") {
 				const r = message as ToolResultMessage;
+				if (r.usage) count(TOOLS_ROW, r.usage);
 				const patch = (r.details as Json | undefined)?.patch;
 				if (r.toolName !== "edit" || r.isError || typeof patch !== "string") continue;
 				const lines = patchLines(patch);

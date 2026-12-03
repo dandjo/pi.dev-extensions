@@ -1880,7 +1880,10 @@ and you can work on from there while Pi keeps running on your machine.
   The plan limits (5-hour and weekly windows, model-scoped weekly windows,
   extra usage) come from [claude-usage](#claude-usage) and go out at connect
   and whenever they change. The usage card shows them with Pi's totals of the
-  session: tokens and cost per model, time, and the lines changed by `edit`.
+  session: tokens and cost per model, time, and the lines changed by `edit`,
+  counted as `/session` counts them, on all branches of the session and with
+  the usage extensions record; usage that names no model (tool results,
+  compactions) gets a row `Tools/summaries`.
   Without `claude-usage.ts` the app gets no plan limits. The limit state
   follows the usage endpoint (warning while it grades a window warning or
   critical, rejected at 100 %), since Pi does not see the rate-limit headers
