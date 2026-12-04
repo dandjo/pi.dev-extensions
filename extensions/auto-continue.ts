@@ -45,6 +45,12 @@
  *   gets the renewed one only with its next request. The failed request leaves the model's context as at a limit,
  *   and a note says the run continues. One try per failure: a request that fails so again
  *   right after its try ends the run with the error, and a compaction that fails so is not tried again.
+ * - A tool call whose input Claude Code refused before Pi ran it, such as input that is not valid JSON
+ *   (pi-claude-bridge's "Claude Code rejected pi's tool call … before pi started running it" with Claude Code's
+ *   InputValidationError), lets the run go on. The bridge ends the run on any call Claude Code refuses, while
+ *   Claude Code hands the model such an error as the call's result. The failed request leaves the model's context,
+ *   and a note tells the model that the call did not run, with Claude Code's words, so it writes the call again. One
+ *   try per failure, as above; a call refused by a permission rule or a hook still ends the run.
  * - Whatever starts a run while the limit holds waits the same way after its first failed request: a subagent's
  *   report, a background wait's result, a message from another session, and a scheduled prompt. A
  *   subagent's own Pi process loads this extension as well, so the subagent waits and continues by itself. While a
@@ -91,6 +97,15 @@ const LIMIT =
 	/hit your [^\n]*?limit|reached your [^\n]*?limit|usage[ _-]?limit|limit (?:reached|exceeded|exhausted)|quota|resource[ _-]?exhausted|exhausted your capacity|rate[ _-]?limit|too many (?:requests|tokens)|(?<![\w.])429(?![\w.])|retry delay|UsageLimitError/i;
 /** A login token renewed elsewhere while the request ran: revoked, or run out. */
 const RENEWED = /OAuth token (?:was )?revoked|OAuth (?:access )?token has expired/i;
+/** The note of a request sent again after Claude Code refused the input of a tool call. */
+const REJECTED_TYPE = "auto-continue:tool-input";
+/** pi-claude-bridge's error for a tool call Claude Code refused before Pi ran it: the tool, and Claude Code's words. */
+const REJECTED_CALL =
+	/^Claude Code rejected pi's tool call "([^"]+)" before pi started running it\. Claude Code said: (".*")$/s;
+/** Claude Code's words for a call's input it refuses, such as input that is not valid JSON. */
+const INPUT_ERROR = /^InputValidationError\b/;
+/** Claude Code's words go into the note up to this length; they quote the start of the refused input. */
+const SAID_MAX_CHARS = 1_000;
 /** Credit and billing errors: without a reset time they never reset by themselves. */
 const BILLING =
 	/insufficient[ _-]?(?:credit|balance|funds|quota)|credit[ _-]?balance|out of (?:usage )?credits|payment required|(?<![\w.])402(?![\w.])|spend(?:ing)?[ _-]?limit|top[ -]?up|recharge|exceeded your current quota|plan and billing details/i;
@@ -377,6 +392,14 @@ interface RenewedDetails {
 	error: string;
 }
 
+/** What the note of a request sent again after Claude Code refused the input of a tool call carries. */
+interface RejectedDetails {
+	/** When the request failed, the tool, and what Claude Code said. */
+	at: number;
+	tool: string;
+	said: string;
+}
+
 /** The custom entry that marks a wait as ended by Pi quitting, not by Esc. */
 interface QuitMark {
 	quit: true;
@@ -458,6 +481,30 @@ function renewedText(d: RenewedDetails): string {
 	return `${failed} (${d.error.trim()}). ${again} Continue the task you were on; do not repeat finished work.`;
 }
 
+/** The tool and Claude Code's words when Claude Code refused a tool call's input before Pi ran it, else undefined. */
+function rejectedInput(text: string): { tool: string; said: string } | undefined {
+	const match = REJECTED_CALL.exec(text.trim());
+	if (!match) return undefined;
+	let said: unknown;
+	try {
+		said = JSON.parse(match[2]);
+	} catch {
+		return undefined;
+	}
+	if (typeof said !== "string") return undefined;
+	const words = said.trim().replace(/^<tool_use_error>\s*/, "").replace(/\s*<\/tool_use_error>$/, "");
+	if (!INPUT_ERROR.test(words)) return undefined;
+	const cut = words.length > SAID_MAX_CHARS ? `${words.slice(0, SAID_MAX_CHARS)}…` : words;
+	return { tool: match[1], said: cut };
+}
+
+function rejectedText(d: RejectedDetails): string {
+	const failed = `Your call of the tool "${d.tool}" at ${new Date(d.at).toISOString()} did not run:`;
+	const why = `Claude Code refused its input, so nothing happened. Claude Code said: ${d.said}`;
+	const again = "Call the tool again, with arguments that are valid JSON and match its parameters.";
+	return `${failed} ${why}\n${again} Continue the task you were on; do not repeat finished work.`;
+}
+
 export default function (pi: ExtensionAPI) {
 	const sources = new Map<string, PlanUsageSource>();
 	/** The headers of the run's last refused response, where the transport hands them over. */
@@ -470,6 +517,10 @@ export default function (pi: ExtensionAPI) {
 	let lastRenewed: RenewedDetails | undefined;
 	/** Such a request was sent again, and no request has gone through since. */
 	let renewedTried = false;
+	/** The last request ended on a tool call whose input Claude Code refused, until agent_before_settle takes it. */
+	let lastRejected: RejectedDetails | undefined;
+	/** Such a request was sent again, and no request has gone through since. */
+	let rejectedTried = false;
 	/** The limit hits of the session's runs. */
 	const runTries: Tries = { hits: 0, probes: 0, firstAt: 0 };
 	/** Set when a wait let its request go, until that request ends. */
@@ -744,6 +795,15 @@ export default function (pi: ExtensionAPI) {
 		return box;
 	});
 
+	pi.registerMessageRenderer<RejectedDetails>(REJECTED_TYPE, (message, { outputPad }, theme) => {
+		const d = message.details;
+		const call = d ? `The ${d.tool} call` : "A tool call";
+		const line = `${call} did not run: Claude Code refused its input · the model writes it again`;
+		const box = new Box(outputPad, 1, (t) => theme.bg("customMessageBg", t));
+		box.addChild(new Text(theme.fg("dim", `› ${line}`), 0, 0));
+		return box;
+	});
+
 	pi.events.on("plan-usage:source", (data) => {
 		const offered = data as PlanUsageSource | undefined;
 		if (typeof offered?.id === "string" && typeof offered.snapshot === "function" && typeof offered.appliesTo === "function") {
@@ -759,6 +819,8 @@ export default function (pi: ExtensionAPI) {
 		hitAgain = false;
 		lastRenewed = undefined;
 		renewedTried = false;
+		lastRejected = undefined;
+		rejectedTried = false;
 		runTries.hits = 0;
 		runTries.probes = 0;
 		released = false;
@@ -899,20 +961,26 @@ export default function (pi: ExtensionAPI) {
 		const response = refused;
 		refused = undefined;
 		const text = message.errorMessage ?? "";
-		if (message.stopReason === "error" && LIMIT.test(text)) {
+		// First: Claude Code's words quote the refused input, which may read like a limit or a login error.
+		const rejected = message.stopReason === "error" ? rejectedInput(text) : undefined;
+		lastRejected = rejected ? { at: Date.now(), ...rejected } : undefined;
+		if (message.stopReason === "error" && !rejected && LIMIT.test(text)) {
 			hitAgain ||= again;
 			lastLimit = { text, at: Date.now(), headers: response?.status === 429 ? response.headers : undefined };
 			return;
 		}
 		lastLimit = undefined;
 		hitAgain = false;
-		const renewed = message.stopReason === "error" && RENEWED.test(text);
+		const renewed = message.stopReason === "error" && !rejected && RENEWED.test(text);
 		lastRenewed = renewed ? { at: Date.now(), error: text } : undefined;
 		if (message.stopReason !== "aborted") {
 			runTries.hits = 0;
 			runTries.probes = 0;
 			// A request that went through: a later renewal gets a try of its own.
-			if (message.stopReason !== "error") renewedTried = false;
+			if (message.stopReason !== "error") {
+				renewedTried = false;
+				rejectedTried = false;
+			}
 		}
 	});
 
@@ -922,10 +990,12 @@ export default function (pi: ExtensionAPI) {
 		const again = hitAgain;
 		// A request that failed so again right after its try ends the run with the error.
 		const renewed = renewedTried ? undefined : lastRenewed;
+		const rejected = rejectedTried ? undefined : lastRejected;
 		lastLimit = undefined;
 		hitAgain = false;
 		lastRenewed = undefined;
-		if (event.outcome !== "error" || (!hit && !renewed)) return undefined;
+		lastRejected = undefined;
+		if (event.outcome !== "error" || (!hit && !renewed && !rejected)) return undefined;
 		const messages = event.context.contextMessages;
 		const last = messages[messages.length - 1];
 		if (!last || last.role !== "assistant" || last.stopReason !== "error") return undefined;
@@ -948,6 +1018,24 @@ export default function (pi: ExtensionAPI) {
 						content: renewedText(renewed),
 						display: true,
 						details: renewed,
+					},
+				],
+				continue: true,
+			};
+		}
+		if (rejected) {
+			// No wait: the note tells the model why its call did not run, and it writes the call again.
+			rejectedTried = true;
+			return {
+				entries: [
+					...event.entries,
+					{ type: "context_edit", targetId: entry.sourceEntry.id, replacement: null },
+					{
+						type: "custom_message",
+						customType: REJECTED_TYPE,
+						content: rejectedText(rejected),
+						display: true,
+						details: rejected,
 					},
 				],
 				continue: true,
@@ -981,6 +1069,8 @@ export default function (pi: ExtensionAPI) {
 		armed = undefined;
 		lastRenewed = undefined;
 		renewedTried = false;
+		lastRejected = undefined;
+		rejectedTried = false;
 		setWaiting(false);
 	});
 

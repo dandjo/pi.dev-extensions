@@ -2319,6 +2319,16 @@ you send a prompt.
   with the renewed login`. One try per failure: a request that fails so again
   right after its try ends the run with the error, and a compaction that
   fails so is not tried again.
+- A tool call whose input Claude Code refused before Pi ran it, such as
+  input that is not valid JSON, lets the run go on. pi-claude-bridge ends the
+  run on any call Claude Code refuses (`Claude Code rejected pi's tool call
+  "edit" before pi started running it` with Claude Code's
+  `InputValidationError`), while Claude Code itself hands the model such an
+  error as the call's result. The failed request leaves the model's context,
+  and a note with Claude Code's words tells the model that the call did not
+  run, so it writes the call again: `The edit call did not run: Claude Code
+  refused its input · the model writes it again`. One try per failure, as
+  above; a call refused by a permission rule or a hook still ends the run.
 - While the run waits, the plan's limits are asked every five minutes, and
   once a used-up window is free again, the run continues early.
 - Whatever starts a run while the limit holds waits the same way after its
