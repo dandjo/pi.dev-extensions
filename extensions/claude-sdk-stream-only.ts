@@ -2,7 +2,7 @@
  * Claude Code on streamed responses only, with tool inputs streamed as the model writes them.
  *
  * When a streamed response stalls, Claude Code repeats the request without streaming and gets the answer as one
- * assistant message per content block, under a new message id and without stream events. pi-claude-agent-sdk (the
+ * assistant message per content block, under a new message id and without stream events. pi-claude-bridge (the
  * claude-bridge provider) passes such an answer on, but it ends Pi's response at the first tool call in it, so of
  * parallel tool calls only the first reaches Pi: the others stay parked in the provider's MCP bridge, Claude Code waits
  * for their results, and Pi waits for the response, until the run is aborted.

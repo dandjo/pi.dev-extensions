@@ -6,14 +6,13 @@
  * - A bash tool call without timeout gets the default, 120 seconds as in Claude Code. A call that gives its own keeps
  *   it. Pi stops the command with everything it started when the time is up. Whether the call came with one is read
  *   from its arguments as the model sent them (tool_execution_start): a default another extension set before this
- *   handler runs (pi-claude-agent-sdk sets 120 seconds for its claude-bridge models) gives way to this one, so the
+ *   handler runs (pi-claude-bridge sets 120 seconds for its claude-bridge models) gives way to this one, so the
  *   setting and the hint below apply there as well.
  * - The model learns of the default from a guideline of the bash tool, so it sets timeout itself for a build, a test
  *   run, or an install that takes longer: Pi renders it into its prompt's <rules>. A custom prompt (a SYSTEM.md of the
- *   user's) gets it in its "Guidelines:" list when it has one, and goes without otherwise. pi-claude-agent-sdk (the
- *   claude-bridge provider) passes Claude Code only the portable parts of Pi's prompt (context files, skills, a custom
- *   prompt, appended text, sections), not its rules, so the guideline does not reach its models either. Either way,
- *   the hint after a timeout tells the model.
+ *   user's) gets it in its "Guidelines:" list when it has one, and goes without otherwise; the hint after a timeout
+ *   tells the model either way. pi-claude-bridge (the claude-bridge provider) passes Pi's whole prompt on to Claude
+ *   Code, the guideline with it.
  * - A command the default stopped comes back with a hint: run it again with the timeout it needs, use the wait tool
  *   for something that has not happened yet, or find the process that did not end.
  * - {"seconds": n} in ~/.pi/agent/bash-timeout.json changes the default; 0 turns it off. The user's own ! commands

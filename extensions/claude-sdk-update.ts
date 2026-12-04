@@ -1,7 +1,7 @@
 /**
- * Claude Agent SDK updates for pi-claude-agent-sdk.
+ * Claude Agent SDK updates for pi-claude-bridge.
  *
- * pi-claude-agent-sdk (the claude-bridge provider) runs Claude through the Claude Agent SDK, and the SDK's platform
+ * pi-claude-bridge (the claude-bridge provider) runs Claude through the Claude Agent SDK, and the SDK's platform
  * package brings the Claude Code executable along. Claude Code takes each model's context window from a registry built
  * into it: a model newer than the bundled Claude Code counts as 200k, and Claude Code refuses a longer session with
  * "Prompt is too long" before any request, although the model takes 1M. The package pins the SDK to one exact version,
@@ -13,9 +13,9 @@
  * override outlasts `pi install` and `pi update`. Only the SDK is overridden; its platform packages follow it, since
  * the SDK names them at its own version.
  *
- * - At every Pi start in the terminal, the SDK pi-claude-agent-sdk uses (its own copy below it, else the hoisted one)
+ * - At every Pi start in the terminal, the SDK pi-claude-bridge uses (its own copy below it, else the hoisted one)
  *   is compared in the background with the npm registry's latest version. Pi in print, JSON, or RPC mode, subagents,
- *   Pi with PI_OFFLINE set, and a root without pi-claude-agent-sdk do not check.
+ *   Pi with PI_OFFLINE set, and a root without pi-claude-bridge do not check.
  * - A newer version is installed right away: the override is set to it, or raised (never lowered), and
  *   `npm install --legacy-peer-deps` runs as Pi installs its packages: without that flag npm 7 and newer would install
  *   Pi itself as a peer dependency. A notice names the old and the new SDK and Claude Code version. Pi processes
@@ -55,7 +55,7 @@ import { promisify } from "node:util";
 
 const SDK = "@anthropic-ai/claude-agent-sdk";
 /** The Pi package that runs on the SDK; without it in the npm root this extension does nothing. */
-const PACKAGE = "pi-claude-agent-sdk";
+const PACKAGE = "pi-claude-bridge";
 const ROOT = path.join(getAgentDir(), "npm");
 const PACKAGE_JSON = path.join(ROOT, "package.json");
 const LOCK_FILE = path.join(ROOT, ".claude-sdk-update.lock");
@@ -85,7 +85,7 @@ interface Sdk {
 /** What is installed, and what decides it. */
 interface State {
 	installed: Sdk;
-	/** The version (or range) pi-claude-agent-sdk declares for the SDK. */
+	/** The version (or range) pi-claude-bridge declares for the SDK. */
 	pinned?: string;
 	/** The override in the npm root's package.json. */
 	override?: string;
@@ -125,7 +125,7 @@ function readJson(file: string): any {
 	}
 }
 
-/** pi-claude-agent-sdk in the npm root with the SDK version it declares; null when it is not installed there. */
+/** pi-claude-bridge in the npm root with the SDK version it declares; null when it is not installed there. */
 function installedPackage(): { pinned?: string } | null {
 	const manifest = readJson(path.join(ROOT, "node_modules", PACKAGE, "package.json"));
 	if (!manifest || typeof manifest !== "object") return null;
@@ -156,7 +156,7 @@ function platformPackages(location: string): string[] {
 class IncompleteStage extends Error {}
 
 /**
- * The SDK pi-claude-agent-sdk loads: its own copy below it (npm nests one there when another version is hoisted),
+ * The SDK pi-claude-bridge loads: its own copy below it (npm nests one there when another version is hoisted),
  * else the hoisted one; null when there is none. claude-remote-control.ts looks it up in the same order.
  */
 function installedSdk(): Sdk | null {
@@ -408,7 +408,7 @@ async function check(automatic: boolean, onUpdate: (from: Sdk, to: string) => vo
 	return { kind: "updated", from: state.installed, state: { ...state, installed: after, override: latest } };
 }
 
-/** Removes the override and installs the version pi-claude-agent-sdk pins. */
+/** Removes the override and installs the version pi-claude-bridge pins. */
 async function pin(): Promise<Result> {
 	const found = currentState();
 	if (!("command" in found)) return { kind: "absent", reason: found.reason };
@@ -509,7 +509,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand(COMMAND, {
-		description: "Update the Claude Agent SDK of pi-claude-agent-sdk to the newest version; `pinned` goes back to the package's",
+		description: "Update the Claude Agent SDK of pi-claude-bridge to the newest version; `pinned` goes back to the package's",
 		getArgumentCompletions: (prefix: string) =>
 			["latest", "pinned"].filter((value) => value.startsWith(prefix.trim())).map((value) => ({ value, label: value })),
 		handler: async (args, command) => {

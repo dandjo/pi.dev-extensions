@@ -360,7 +360,7 @@ function lowestThinking(ctx: ExtensionContext, model: Model<Api>): "minimal" | "
 /**
  * One request without tools or history, cancelled after two minutes. maxTokens is the size of the answer; a model
  * that must think gets THINKING_ROOM on top. The reply's stopReason is "error" or "aborted" when it failed. With
- * cacheRetention "none", pi-claude-agent-sdk runs it as an isolated one-off Claude Code query with this system prompt,
+ * cacheRetention "none", pi-claude-bridge runs it as an isolated one-off Claude Code query with this system prompt,
  * apart from the conversation's own.
  */
 function askModel(

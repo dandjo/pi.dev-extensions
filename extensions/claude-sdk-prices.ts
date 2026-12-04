@@ -1,7 +1,7 @@
 /**
- * Claude SDK prices: list prices for the models of the claude-bridge provider (pi-claude-agent-sdk).
+ * Claude SDK prices: list prices for the models of the claude-bridge provider (pi-claude-bridge).
  *
- * pi-claude-agent-sdk registers its models with every price at 0 (buildModels in its models.ts), because a Claude
+ * pi-claude-bridge registers its models with every price at 0 (buildModels in its models.ts), because a Claude
  * subscription is not billed per token. Pi computes the cost of a reply from the model's prices, so every reply,
  * the status line, the subagents panel, and the model ladder of subagents.ts (which needs a price for every rung)
  * showed nothing.
@@ -46,7 +46,7 @@ function addPrices(pi: ExtensionAPI, ctx: ExtensionContext): void {
 
 export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => addPrices(pi, ctx));
-	// A provider registered after session_start (pi-claude-agent-sdk does so in a session with a registry of its own)
+	// A provider registered after session_start (pi-claude-bridge does so in a session with a registry of its own)
 	// is priced before its first request.
 	pi.on("before_agent_start", (_event, ctx) => {
 		if (ctx.model?.provider === PROVIDER && !priced(ctx.model.cost)) addPrices(pi, ctx);

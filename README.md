@@ -58,17 +58,16 @@ connects only while a Claude model is active.
 | Extension                   | What it does                                                                              | Needs                                                            |
 | :-------------------------- | :---------------------------------------------------------------------------------------- | :--------------------------------------------------------------- |
 | `claude-usage.ts`           | Adds the Claude subscription limits and usage credits to the status line                  | `statusline.ts`, Pi's Anthropic login                            |
-| `claude-remote-control.ts`  | `/remote-control`: drive the session from the Claude app and claude.ai/code               | A Claude model on Pi's Anthropic login, `pi-claude-agent-sdk`    |
+| `claude-remote-control.ts`  | `/remote-control`: drive the session from the Claude app and claude.ai/code               | A Claude model, Pi's Anthropic login, `pi-claude-bridge`         |
 
 **The claude-bridge provider** (`claude-sdk-*`). They work on
-`pi-claude-agent-sdk` and do nothing without it.
+`pi-claude-bridge` and do nothing without it.
 
 | Extension                   | What it does                                                                              | Needs                                                            |
 | :-------------------------- | :---------------------------------------------------------------------------------------- | :--------------------------------------------------------------- |
-| `claude-sdk-prices.ts`      | Gives the claude-bridge models Anthropic's list prices, so replies show what they cost    | `pi-claude-agent-sdk`                                            |
-| `claude-sdk-rules.ts`       | Passes Pi's rules, the guidelines of the tools among them, on to Claude Code              | `pi-claude-agent-sdk`                                            |
-| `claude-sdk-stream-only.ts` | Keeps Claude Code on streamed responses, so a stalled one cannot leave Pi waiting         | `pi-claude-agent-sdk`                                            |
-| `claude-sdk-update.ts`      | Installs a newer Claude Agent SDK, and with it Claude Code, as soon as there is one       | `pi-claude-agent-sdk`, npm                                       |
+| `claude-sdk-prices.ts`      | Gives the claude-bridge models Anthropic's list prices, so replies show what they cost    | `pi-claude-bridge`                                               |
+| `claude-sdk-stream-only.ts` | Keeps Claude Code on streamed responses, so a stalled one cannot leave Pi waiting         | `pi-claude-bridge`                                               |
+| `claude-sdk-update.ts`      | Installs a newer Claude Agent SDK, and with it Claude Code, as soon as there is one       | `pi-claude-bridge`, npm                                          |
 
 Every extension is a single file that works on its own. Code that several of
 them need — the [small model](#small-model) choice, the overlay frame,
@@ -84,14 +83,14 @@ others while Pi runs goes through Pi's event bus instead:
 ## Set up Pi
 
 Follow the steps in order — together they are the complete setup: Pi itself,
-the Claude subscription, all thirty-three extensions, and the browser
+the Claude subscription, all thirty-two extensions, and the browser
 connection. Every step except the Chrome switch in step 4 is a shell command,
 so an agent can carry them out as well.
 
 What you need first:
 
-- A Claude subscription (Pro or Max); step 2 signs Pi in to it. Claude Code
-  itself need not be installed: the provider brings its own
+- A Claude subscription (Pro or Max), and Claude Code to sign in to it
+  (`npm install -g @anthropic-ai/claude-code`); step 2 signs it and Pi in
 - Google Chrome 144 or newer, for the browser connection
 
 ### 1. Install Pi
@@ -113,22 +112,25 @@ Claude subscription.
 ### 2. Run Claude on your subscription
 
 ```bash
-pi install npm:pi-claude-agent-sdk
+pi install npm:pi-claude-bridge
 ```
 
-The package runs Claude models through Claude Code on Pi's own Anthropic
-login, so requests count against your subscription, not API billing. Sign Pi
-in once: start `pi`, run `/login`, and pick Anthropic (Claude Pro/Max). Pi
-keeps the login in `~/.pi/agent/auth.json`, renews it by itself, and hands it
-to every Claude Code process the package starts; a Claude Code login of its
-own is not needed. Make the provider the default in
+The package runs Claude models through Claude Code on Claude Code's own
+login, so requests count against your subscription, not API billing. Sign
+Claude Code in once with `claude auth login`; Claude Code keeps the login,
+renews it by itself, and every Claude Code process the package starts uses it.
+Sign Pi in as well: start `pi`, run `/login`, and pick Anthropic (Claude
+Pro/Max). Pi keeps that login in `~/.pi/agent/auth.json` for the plan limits
+of the status line and for Remote Control. On a Max plan,
+`~/.pi/agent/claude-bridge.json` with `{"provider": {"plan": "max"}}` gives
+Opus 4.6 its 1M context. Make the provider the default in
 `~/.pi/agent/settings.json`, next to the `packages` entry the install wrote:
 
 ```json
 {
   "defaultProvider": "claude-bridge",
   "defaultModel": "claude-opus-5-5",
-  "packages": ["npm:pi-claude-agent-sdk"],
+  "packages": ["npm:pi-claude-bridge"],
   "compaction": {
     "reserveTokens": 32768,
     "modelOverrides": {
@@ -184,7 +186,7 @@ Install this repository as a Pi package:
 pi install git:github.com/dandjo/pi.dev-extensions
 ```
 
-Pi clones it into `~/.pi/agent/git/` and loads all thirty-three extensions
+Pi clones it into `~/.pi/agent/git/` and loads all thirty-two extensions
 from there; `pi list` shows the package. [package-update](#package-update)
 brings new versions at every start, new and renamed extensions included, and
 reloads Pi once it is idle; `/update` fetches them at once. There is no build
@@ -311,7 +313,7 @@ needs nothing. What changes with a provider other than Claude:
   `claude-usage.ts` shows nothing without Pi's Anthropic login on a Claude
   subscription, `claude-remote-control.ts` connects only while a Claude model
   is active, and the `claude-sdk-*` files do nothing without
-  `pi-claude-agent-sdk`.
+  `pi-claude-bridge`.
 - Subagents name a tier: `small` and `large` resolve on the current provider,
   `Explore` runs on `small`, and a Claude family the provider lacks (`haiku`
   elsewhere) falls back to its tier. `~/.pi/agent/subagents.json` names the
@@ -334,7 +336,7 @@ Keeps this package of extensions current. It needs nothing from any provider.
 - The package is the one `pi install` put this file in. Every other installed
   package stays as it is until `pi update` by hand; `pi-web-access` is pinned
   on purpose, and [claude-sdk-update](#claude-sdk-update) keeps the Claude
-  Agent SDK of `pi-claude-agent-sdk` current.
+  Agent SDK of `pi-claude-bridge` current.
 - At every Pi start (not with `PI_OFFLINE` set), the package is brought up to
   date in the background with
   `pi update <package>`, as by hand, but in a separate process, so its output
@@ -428,14 +430,15 @@ them. The endpoint is rate-limited per account, so all Pi
 sessions share one answer through `~/.cache/pi-statusline/usage.json`: one
 session at a time asks, at most every five minutes, and the others read the
 file, so a new session shows the limits right away. The access token is
-Pi's own Anthropic login (`/login`, Anthropic (Claude Pro/Max)), the one the
-`claude-bridge` provider runs on, as Pi hands it to extensions: Pi renews a
-token that ran out before it hands it over, also after hours without a prompt.
-The token is never refreshed here and never written to the cache.
+Pi's own Anthropic login (`/login`, Anthropic (Claude Pro/Max)), not Claude
+Code's that the `claude-bridge` provider runs on, as Pi hands it to
+extensions: Pi renews a token that ran out before it hands it over, also after
+hours without a prompt. The token is never refreshed here and never written to
+the cache.
 
 Between the fetches, every response of the providers `claude-bridge` and
 `anthropic` updates the `5h` and `7d` rows from its
-`anthropic-ratelimit-unified-*` headers, which `pi-claude-agent-sdk` rebuilds
+`anthropic-ratelimit-unified-*` headers, which `pi-claude-bridge` rebuilds
 from Claude Code's rate-limit events, and the shared answer with them, so the
 rows follow each response. The fetches stay for the start, for idle times, and
 for what the headers lack: the model-scoped windows and the usage credits.
@@ -1935,7 +1938,7 @@ and you can work on from there while Pi keeps running on your machine.
   does it ([background-agents](#background-agents)).
 - Transport: the Claude Agent SDK's bridge module
   (`@anthropic-ai/claude-agent-sdk/bridge`, marked alpha), which
-  `pi-claude-agent-sdk` installs: under `~/.pi/agent/npm` or in a project's
+  `pi-claude-bridge` installs: under `~/.pi/agent/npm` or in a project's
   `.pi/npm`, wherever Pi put that package, the SDK in the package's own
   `node_modules` first, else the one npm hoisted beside it. It creates the
   session, mints a four-hour worker credential, and runs the event stream,
@@ -1981,11 +1984,12 @@ and you can work on from there while Pi keeps running on your machine.
     request failed with "not supported in this context". The copy passes all
     four on.
 - Login: a claude.ai OAuth token with the `user:sessions:claude_code` scope:
-  Pi's own Anthropic login (`/login`, Anthropic (Claude Pro/Max)), the one the
-  `claude-bridge` provider runs on. An Anthropic API key cannot open Remote
-  Control sessions; `/rc` then says so. The token is read fresh for every
-  request and never refreshed here. Remote Control needs a Claude model:
-  without one, `/rc` declines, and switching to another model disconnects.
+  Pi's own Anthropic login (`/login`, Anthropic (Claude Pro/Max)), not Claude
+  Code's that the `claude-bridge` provider runs on. An Anthropic API key
+  cannot open Remote Control sessions; `/rc` then says so. The token is read
+  fresh for every request and never refreshed here. Remote Control needs a
+  Claude model: without one, `/rc` declines, and switching to another model
+  disconnects.
   Remote Control needs a Pro, Max, Team, or Enterprise plan; on Team and
   Enterprise an owner must allow it in the Claude Code admin settings.
 - Overnight: Pi renews a login that ran out before it hands it over, so the
@@ -1996,14 +2000,14 @@ and you can work on from there while Pi keeps running on your machine.
   claude.ai data policy; execution and files stay on your machine, and the
   session only makes outbound HTTPS requests. Disconnecting and quitting
   archive the remote session.
-- `pi-claude-agent-sdk` 0.12.1 pins SDK 0.3.321;
+- `pi-claude-bridge` 0.13.2 pins SDK 0.3.321;
   [claude-sdk-update](#claude-sdk-update) installs a newer one, which loads at
   the next start or `/reload`. The bridge API is not a public interface and
   can change with any SDK release.
 
 ## claude-sdk-prices
 
-Puts a price on the replies of `claude-bridge`. `pi-claude-agent-sdk`
+Puts a price on the replies of `claude-bridge`. `pi-claude-bridge`
 registers its models with every price at 0, because a Claude subscription is
 not billed per token. Pi computes the cost of a reply from the model's prices,
 so the status line, the subagents panel, and every reply showed $0, and
@@ -2020,33 +2024,12 @@ rung.
 - A model without a twin at `anthropic` keeps 0; with any other provider it
   does nothing.
 
-## claude-sdk-rules
-
-Gives Claude the rules of Pi's system prompt. `pi-claude-agent-sdk` runs Claude
-Code with its own system prompt and appends only the portable parts of Pi's:
-context files, skills, a custom prompt, appended text, and the sections
-extensions add. Pi's `<rules>` are not among them, and with them every
-guideline the tools bring: Claude sees each tool's description, but not when
-to use it, or not.
-
-- While a `claude-bridge` model runs, it builds the rules as Pi does and adds
-  them as the section `rules`. That section takes the place of Pi's own rules
-  with the same text, so Pi's prompt stays as it was, and the provider passes
-  it on.
-- The rules change only with the tools and their guidelines, so the prompt
-  stays the same from turn to turn and the provider keeps its Claude Code
-  session.
-- A guideline that an extension loaded after this one adds at run time is
-  missing; `bash-timeout.ts` loads before it.
-- With a custom prompt (a `SYSTEM.md` of your own), which has no rules in Pi
-  either, and with any other provider it adds nothing.
-
 ## claude-sdk-stream-only
 
 Keeps a stalled response from hanging the run. When a streamed response
 stalls, Claude Code repeats the request without streaming and gets the answer
 as one finished message per content block, without stream events.
-`pi-claude-agent-sdk` passes such an answer on, but ends Pi's response at its
+`pi-claude-bridge` passes such an answer on, but ends Pi's response at its
 first tool call, so of parallel tool calls only the first reaches Pi: the
 others wait for Pi while Pi waits for the answer, until the run is aborted.
 
@@ -2067,7 +2050,7 @@ others wait for Pi while Pi waits for the answer, until the run is aborted.
 
 ## claude-sdk-update
 
-Keeps the Claude Agent SDK of `pi-claude-agent-sdk` current. The SDK brings
+Keeps the Claude Agent SDK of `pi-claude-bridge` current. The SDK brings
 Claude Code along, and Claude Code takes each model's context window from a
 list built into it: a model newer than the bundled Claude Code counts as 200k,
 so Claude Code refuses a longer session with "Prompt is too long" before any
@@ -2083,9 +2066,9 @@ missing, and npm keeps the field, so the override outlasts `pi install` and
 it.
 
 - At every start in the terminal, Pi compares the SDK that
-  `pi-claude-agent-sdk` uses with the npm registry's latest version, in the
+  `pi-claude-bridge` uses with the npm registry's latest version, in the
   background. Print, JSON, and RPC mode, subagents, `PI_OFFLINE`, and an npm
-  root without `pi-claude-agent-sdk` skip the check.
+  root without `pi-claude-bridge` skip the check.
 - A newer version is installed right away: the override is set to it, or
   raised, never lowered, and `npm install --legacy-peer-deps` runs as Pi
   installs its packages: without the flag, npm would install Pi itself as a
@@ -2135,7 +2118,7 @@ it.
 
 Keeps a request alive through network trouble the way Claude Code does. Pi on
 its own retries three times within 14 seconds and shows nothing while a
-request hangs. Through `pi-claude-agent-sdk`, Claude Code's own retries stay
+request hangs. Through `pi-claude-bridge`, Claude Code's own retries stay
 invisible too, because the provider drops their messages: Pi says "Working…"
 for as long as Claude Code retries, twenty minutes and more when its connects
 time out.
@@ -2143,7 +2126,8 @@ time out.
 - After 20 seconds without stream data, the working message counts the wait
   and says whether the API host answers, as Claude Code's "Waiting for API
   response · check your network" does. The check is a TCP connect to the
-  model's API host (`api.anthropic.com` for `claude-bridge`), through
+  model's API host (for `claude-bridge` `api.anthropic.com`, or the
+  `ANTHROPIC_BASE_URL` Claude Code inherits from Pi's environment), through
   `HTTPS_PROXY` when one is set. A provider without an http(s) base URL other
   than `claude-bridge` is not checked unless `probeHost` names a host for it.
 - While the host does not answer, the message names the cause in Claude
@@ -2461,15 +2445,14 @@ open ran for 42 minutes.
 
 - A bash call without `timeout` stops after 120 seconds, as in Claude Code;
   Pi ends the command with everything it started. A call with its own
-  `timeout` keeps it. `pi-claude-agent-sdk` sets 120 seconds of its own on a
+  `timeout` keeps it. `pi-claude-bridge` sets 120 seconds of its own on a
   call without one; the setting below takes its place.
 - The model learns of the default from a guideline for the bash tool, so it
   gives `timeout` itself for a build, a test run, or an install that takes
   longer. Pi puts it into its prompt's rules, and a `SYSTEM.md` of your own
-  into its list of guidelines when it has one. `pi-claude-agent-sdk` hands
-  Claude Code only parts of Pi's prompt (context files, skills, appended
-  text), not its rules, so its models, like a `SYSTEM.md` without such a list,
-  go without, and the hint below tells the model.
+  into its list of guidelines when it has one; a `SYSTEM.md` without such a
+  list goes without, and the hint below tells the model. `pi-claude-bridge`
+  hands Claude Code the whole prompt, the guideline with it.
 - A call the default stopped comes back with a hint: run it again with the
   timeout it needs, use [wait](#wait) for something that has not happened
   yet, or close the process that did not end, such as a browser or a server.

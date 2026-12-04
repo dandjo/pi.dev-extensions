@@ -199,8 +199,8 @@ export default function (pi: ExtensionAPI) {
 					reasoning: model.reasoning ? "low" : undefined,
 					signal: AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS), ...(cancel ? [cancel] : [])]),
 					sessionId: uuidv7(),
-					// pi-claude-agent-sdk takes a request with its own system prompt only as an isolated one-off query, which it
-					// runs for cacheRetention "none"; the answer then arrives whole instead of streamed.
+					// pi-claude-bridge takes a request with its own system prompt only as an isolated one-off query,
+					// which it runs for cacheRetention "none"; the answer then arrives whole instead of streamed.
 					...(model.provider === "claude-bridge" && { cacheRetention: "none" as const }),
 				},
 			);

@@ -17,13 +17,13 @@
  * fetched in the background so a render never waits on the network, and only while the status line shows the rows.
  * The endpoint is rate-limited per account, so all pi sessions share one answer through CACHE_FILE: whichever
  * session takes the lock asks, at most every USAGE_TTL_MS, and the others read the file. The OAuth access token is
- * Pi's own Anthropic login (/login, Anthropic, Claude subscription), the one the claude-bridge provider
- * (pi-claude-agent-sdk) runs on, as ctx.modelRegistry.getProviderAuth("anthropic") hands it out: Pi renews a token
+ * Pi's own Anthropic login (/login, Anthropic, Claude subscription), not Claude Code's that the claude-bridge provider
+ * (pi-claude-bridge) runs on, as ctx.modelRegistry.getProviderAuth("anthropic") hands it out: Pi renews a token
  * that ran out before it does. Without a usable login the Limits row names /login. The token is never written to the
  * cache and never refreshed here.
  *
  * Between the fetches, every response of the claude-bridge and anthropic providers updates the 5h and 7d windows from
- * its anthropic-ratelimit-unified-* headers (after_provider_response; pi-claude-agent-sdk rebuilds them from Claude
+ * its anthropic-ratelimit-unified-* headers (after_provider_response; pi-claude-bridge rebuilds them from Claude
  * Code's rate-limit events), and the shared answer with them, so the rows follow each response. The fetches stay for
  * the start, for idle times, and for what the headers lack: the model-scoped windows and the usage credits.
  *
@@ -175,7 +175,7 @@ type AuthRegistry = Pick<ExtensionContext["modelRegistry"], "getProviderAuth">;
 type AnthropicLogin = { token: string } | { reason: "none" | "api-key" | "failed" };
 
 /**
- * Pi's own Anthropic login (/login, Anthropic, Claude subscription), the one the claude-bridge provider runs on, as
+ * Pi's own Anthropic login (/login, Anthropic, Claude subscription), not Claude Code's that claude-bridge runs on, as
  * getProviderAuth("anthropic") resolves it: Pi renews a stored OAuth token that runs out before it hands it over, so
  * the token is valid, and it is never refreshed here. The token is never printed and never written anywhere.
  * claude-remote-control.ts carries a copy of this function: change them alike.
@@ -252,7 +252,7 @@ const HEADER_WINDOWS = [
 
 /**
  * The 5h and 7d windows the anthropic-ratelimit-unified-* headers of a response name, as the Anthropic API sends them
- * and pi-claude-agent-sdk rebuilds them: utilization as a fraction, the reset in epoch seconds.
+ * and pi-claude-bridge rebuilds them: utilization as a fraction, the reset in epoch seconds.
  */
 function headerWindows(raw: Record<string, string> | undefined): HeaderWindow[] {
 	if (!raw) return [];
@@ -611,7 +611,7 @@ export default function (pi: ExtensionAPI) {
 		changed();
 	}
 
-	// pi-claude-agent-sdk passes Claude Code's rate-limit events on as these headers; the anthropic provider has them
+	// pi-claude-bridge passes Claude Code's rate-limit events on as these headers; the anthropic provider has them
 	// from the API itself.
 	pi.on("after_provider_response", (event, ctx) => {
 		useRegistry(ctx);

@@ -5,7 +5,7 @@
  * response · check your network"; it aborts a stream that went silent or outlived a system suspend and retries on a
  * fresh connection; it names the cause of a connection error ("No internet route — check your connection or VPN");
  * and it retries ten times with a backoff that doubles from 0.5 s to 32 s. Pi retries three times within 14 s unless
- * its retry settings say otherwise, and shows nothing while a request hangs. Through pi-claude-agent-sdk (the
+ * its retry settings say otherwise, and shows nothing while a request hangs. Through pi-claude-bridge (the
  * claude-bridge provider), Claude Code's own retries stay invisible as well: the provider drops their messages, so Pi
  * shows "Working…" for as long as Claude Code retries, which with connects that time out takes twenty minutes and
  * more. This extension adds Claude Code's behaviour on top of Pi's, with documented extension events only:
@@ -31,8 +31,9 @@
  * - When the API delivers data while the probe fails, the probe does not reflect this network (a proxy Pi does not
  *   see, for example). Probing then stops until Pi restarts; restarts after a disruption follow the grace alone.
  * - The probe goes to the model's API host. A provider without an http(s) base URL is probed only when it is
- *   claude-bridge (pi-claude-agent-sdk), whose Claude Code talks to api.anthropic.com (an Anthropic base URL set in Pi
- *   needs probeHost); any other is not probed (set probeHost for it), and its restarts follow the grace alone.
+ *   claude-bridge (pi-claude-bridge), whose Claude Code talks to api.anthropic.com, or to the ANTHROPIC_BASE_URL it
+ *   inherits from Pi's environment; any other is not probed (set probeHost for it), and its restarts follow the
+ *   grace alone.
  *
  * Optional settings in ~/.pi/agent/network-resilience.json: noticeSeconds (20), graceSeconds (10), stallSeconds
  * (300, 0 turns the silence restart off), maxRestarts (3), offlineWaitMinutes (30, 0 turns the waiting off),
@@ -172,12 +173,13 @@ function probeTarget(ctx: ExtensionContext | undefined, config: Config): Target 
 		const own = hostPort(config.probeHost, 443);
 		if (own) return { ...own, label: own.host };
 	}
-	// pi-claude-agent-sdk's models have the pseudo URL "claude-bridge": Claude Code talks to Anthropic. The provider
-	// drops ANTHROPIC_BASE_URL from Claude Code's environment and passes on only a base URL of Pi's Anthropic login.
+	// pi-claude-bridge's models have the pseudo URL "claude-bridge": Claude Code talks to Anthropic, or to the
+	// ANTHROPIC_BASE_URL it inherits from Pi's environment.
 	const baseUrl = ctx?.model?.baseUrl;
 	const http = baseUrl && /^https?:\/\//.test(baseUrl);
 	if (!http && ctx?.model?.provider !== "claude-bridge") return undefined;
-	const api = http ? baseUrl : "https://api.anthropic.com";
+	const inherited = process.env.ANTHROPIC_BASE_URL;
+	const api = http ? baseUrl : inherited && /^https?:\/\//.test(inherited) ? inherited : "https://api.anthropic.com";
 	const target = hostPort(api, 443) ?? { host: "api.anthropic.com", port: 443 };
 	const proxy = process.env.HTTPS_PROXY ?? process.env.https_proxy ?? process.env.ALL_PROXY ?? process.env.all_proxy;
 	const via = proxy && !bypassesProxy(target.host.toLowerCase()) ? hostPort(proxy, 8080) : undefined;

@@ -20,7 +20,7 @@
  *   step and the reason, read from Node's HTTP diagnostics channels (watchApiRequests), since the bridge returns none.
  *   A remote session that was created but not usable is archived, and once more later when the server refuses that.
  * - Transport: the Claude Agent SDK's bridge module (@anthropic-ai/claude-agent-sdk/bridge, alpha), the copy
- *   pi-claude-agent-sdk brings under ~/.pi/agent/npm. It creates the session (POST /v1/code/sessions), mints the worker
+ *   pi-claude-bridge brings under ~/.pi/agent/npm. It creates the session (POST /v1/code/sessions), mints the worker
  *   credential (POST /v1/code/sessions/{id}/bridge) and runs the event stream, heartbeats and reconnects. This file
  *   translates Pi's conversation into Claude Code's SDK messages and the app's control requests into Pi calls.
  * - Model and effort: the app's model names (aliases, dated ids, a [1m] suffix) resolve among the current provider's
@@ -62,7 +62,7 @@
  *   (bridgeCheck) when Pi starts or reloads while a Claude model is active, and when claude-sdk-update.ts reports a new
  *   SDK ("claude-sdk-update:installed"); a bundle a repair no longer fits gets a warning once per process.
  * - Login: a claude.ai OAuth token with the user:sessions:claude_code scope: Pi's own Anthropic login (/login,
- *   Anthropic, Claude subscription), the one the claude-bridge provider runs on, as
+ *   Anthropic, Claude subscription), not Claude Code's that the claude-bridge provider runs on, as
  *   ctx.modelRegistry.getProviderAuth("anthropic") hands it out. An Anthropic API key cannot open Remote Control
  *   sessions. The token is read fresh for every request and never refreshed here: Pi renews one that ran out before it
  *   hands it over, also after hours without a prompt, when the four-hourly renewal of the worker credential asks for
@@ -301,10 +301,10 @@ async function anthropicLogin(registry: AuthRegistry | null | undefined): Promis
 }
 
 /** The Pi package that brings the Claude Agent SDK, and with it the bridge module. */
-const SDK_PACKAGE = "pi-claude-agent-sdk";
+const SDK_PACKAGE = "pi-claude-bridge";
 
 /**
- * The Claude Agent SDK that pi-claude-agent-sdk brings, wherever Pi installed that package: in the user scope
+ * The Claude Agent SDK that pi-claude-bridge brings, wherever Pi installed that package: in the user scope
  * (~/.pi/agent/npm) or the project scope (.pi/npm). The package's own copy below it comes first (it pins the SDK
  * exactly, so npm nests it when another version is hoisted), then the hoisted one beside it. Undefined when the
  * package or its SDK is in neither.
