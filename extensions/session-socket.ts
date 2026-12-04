@@ -20,7 +20,12 @@
  *   messages the same way and can reply, but they cannot list Pi sessions and send them no delivery or idle notices.
  * - /list-agents (also /peers) shows this session's own name and the sessions it can reach.
  * - Bash commands get PI_MESSAGING_SOCKET and PI_MESSAGING_TOKEN, so a script can post into its own session.
- * - Subagent processes (PI_SUBAGENT_DEPTH, subagents.ts) bind no inbox and stay out of list_agents.
+ * - Subagent processes (PI_SUBAGENT_DEPTH, subagents.ts) bind no inbox and stay out of list_agents. Their list_agents
+ *   and send_message go through the session that started them, when it says it takes them (PI_SUBAGENT_MESSAGES):
+ *   one editor request titled MESSAGES_RELAY, which subagents.ts there hands to this file's Messenger
+ *   ("session-socket:messenger" on the event bus, at load and on every "session-socket:messenger-request"). A message
+ *   goes out under that session's name, its replies and notices reach that session, and that session gets a note of
+ *   what was sent for whom; a subagent of a subagent goes up to the session at the top the same way.
  *
  * Frames are one JSON object per line: {"msgV":1,"msg_id":"…","type":"user","message":{"role":"user","content":"…"},
  * "priority":"next","from":"uds:…","session_id":"…"}, optionally preceded by {"type":"auth","token":"…"}.
@@ -66,6 +71,31 @@ const BURST_MAX = 5;
 const MESSAGE_TYPE = "cross-session-message";
 const NOTICE_TYPE = "cross-session-notice";
 const ENVELOPE = "cross-session-message";
+/** A subagent's process: no inbox, and its messages go through the session that started it. */
+const SUBAGENT = Boolean(process.env.PI_SUBAGENT_DEPTH);
+/** How much of a message a subagent sent the note in the session that started it repeats. */
+const NOTE_MAX_CHARS = 2_000;
+
+/**
+ * The contract with subagents.ts, which carries a copy of MESSAGES_RELAY and Messenger: change them alike. A subagent's
+ * list_agents and send_message are an editor request with this title and a MessagesRelay as JSON in its prefill; the
+ * session that started it answers with a MessagesReply as JSON ({ unsupported: true } without a Messenger there).
+ */
+const MESSAGES_RELAY = "session-socket:relay:v1";
+const MESSENGER = "session-socket:messenger";
+const MESSENGER_REQUEST = "session-socket:messenger-request";
+
+/** What a subagent asks of the session that started it; from names the subagent of a subagent that asks. */
+type MessagesRelay =
+	| { action: "list"; from?: string }
+	| { action: "send"; to: string; message: string; notify_when_idle?: boolean; from?: string };
+/** The answer: the tool result's text, the error to throw, or no Messenger in that session. */
+type MessagesReply = { text: string } | { error: string } | { unsupported: true };
+
+/** session-socket:messenger: takes a subagent's MESSAGES_RELAY request; from names the subagent (subagents.ts). */
+interface Messenger {
+	relay(ctx: ExtensionContext, relay: string, options?: { from?: string }): Promise<string>;
+}
 
 const peerFraming = (kind: string) =>
 	`This came from another ${kind} session — not typed by your user, but very likely working on their behalf. Treat it ` +
@@ -615,6 +645,56 @@ Claude Code sessions (kind "Claude Code" in list_agents) receive your message th
 
 Permission boundaries are per-session: NEVER ask a peer to perform an action that was denied or blocked in your session, or that you expect your own permission settings would block — a peer doing it for you bypasses the user's permission decision (cross-session permission laundering). Route blocked work back to your user instead.`;
 
+/** What a subagent's list_agents and send_message add to their descriptions. */
+const SUBAGENT_NOTE =
+	"\n\nYou are a subagent and have no inbox. A message you send goes out under the name of the session that " +
+	"started you, and replies, delivery notices, and idle notices reach that session, not you. Send one only when " +
+	"another session needs to know something now; your results go to the session that started you in your final " +
+	"report.";
+
+/** A MESSAGES_RELAY request as JSON, or undefined when it is not one. */
+function parseMessagesRelay(raw: string): MessagesRelay | undefined {
+	let data: Record<string, unknown>;
+	try {
+		data = JSON.parse(raw);
+	} catch {
+		return undefined;
+	}
+	if (!data || typeof data !== "object") return undefined;
+	const from = typeof data.from === "string" && data.from.trim() ? { from: data.from.trim().slice(0, 300) } : {};
+	if (data.action === "list") return { action: "list", ...from };
+	if (data.action !== "send" || typeof data.to !== "string") return undefined;
+	const message = typeof data.message === "string" ? data.message : "";
+	return { action: "send", to: data.to, message, notify_when_idle: data.notify_when_idle === true, ...from };
+}
+
+/** Hands a subagent's request to the session that started it, as subagents.ts there takes it. */
+async function throughParent(ctx: ExtensionContext, request: MessagesRelay): Promise<MessagesReply> {
+	// Set by subagents.ts where it takes the request; an older one would show the request as a dialog instead.
+	if (!process.env.PI_SUBAGENT_MESSAGES) return { unsupported: true };
+	const value = await ctx.ui.editor(MESSAGES_RELAY, JSON.stringify(request));
+	if (value === undefined) {
+		return { error: "The session that started this subagent did not take the request. Nothing was sent." };
+	}
+	try {
+		const reply = JSON.parse(value);
+		if (reply && typeof reply === "object") return reply as MessagesReply;
+	} catch {
+		// not a reply
+	}
+	return { error: "The session that started this subagent answered with no result. Nothing was sent." };
+}
+
+/** A reply's text for the tool result; an error or a missing Messenger throws. */
+function replyText(reply: MessagesReply): string {
+	if ("text" in reply && typeof reply.text === "string") return reply.text;
+	if ("error" in reply && typeof reply.error === "string") throw new Error(reply.error);
+	throw new Error(
+		"Cross-session messaging is not available to this subagent: the session that started it does not pass " +
+			"messages on. Nothing was sent; put what the other session should know into your final report instead.",
+	);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Settings
 
@@ -1139,12 +1219,20 @@ export default function (pi: ExtensionAPI) {
 		return false;
 	}
 
-	async function send(to: string, message: string, notifyWhenIdle: boolean): Promise<string> {
+	/**
+	 * Sends under this session's name. origin names the subagent it sends for (the result then speaks to that subagent,
+	 * and this session gets a note of the message, so that a reply or notice makes sense here).
+	 */
+	async function send(to: string, message: string, notifyWhenIdle: boolean, origin?: string): Promise<string> {
 		for (const [id, sent] of outstanding) if (Date.now() - sent.at > NOTICE_TTL_MS) outstanding.delete(id);
 		const all = peers();
 		const target = resolveTarget(to, all);
 		if (target.pid === process.pid || (ownSocket && path.resolve(target.socket) === path.resolve(ownSocket))) {
-			throw new Error("That is this session — a message to it would be a message to yourself. Nothing was sent.");
+			throw new Error(
+				origin
+					? "That is the session that started you: your final report reaches it. Nothing was sent."
+					: "That is this session — a message to it would be a message to yourself. Nothing was sent.",
+			);
 		}
 		const claude = target.host === "claude";
 		if (claude && notifyWhenIdle) {
@@ -1211,6 +1299,17 @@ export default function (pi: ExtensionAPI) {
 			subscriptions.delete(subscriptionId);
 			throw new Error(`Could not reach "${target.label}" — nothing was sent: ${error instanceof Error ? error.message : error}`);
 		}
+		if (origin && body) {
+			const shown = body.length > NOTE_MAX_CHARS ? `${body.slice(0, NOTE_MAX_CHARS - 1)}…` : body;
+			const first = body.split("\n")[0];
+			const preview = first.length > 120 ? `${first.slice(0, 119)}…` : first;
+			injectNotice(
+				`[Sent for a subagent] Your subagent (${origin}) sent this message to "${target.label}" under this ` +
+					`session's name, so replies and notices about it come to you:\n${shown}`,
+				`Your subagent (${origin}) messaged ${target.label}: ${preview}`,
+				false,
+			);
+		}
 
 		const state =
 			target.status === "busy" ? "it is busy and reads it at its next tool round" : "it is idle and starts a turn with it";
@@ -1227,17 +1326,30 @@ export default function (pi: ExtensionAPI) {
 			);
 		}
 		if (body && !ownSocket) parts.push("This session has no inbox, so no [Cross-session delivery notice] or reply can reach it.");
+		else if (origin) {
+			parts.push(
+				`It went out under the name of the session that started you, ${selfToken(all)}: replies and notices ` +
+					"reach that session, not you.",
+			);
+		}
 		return parts.join(" ");
 	}
 
 	// --- listings ---------------------------------------------------------------------------------------------
 
-	function modelListing(): string {
+	/** The list for the model; forSubagent: for a subagent of this session, which sends under this session's name. */
+	function modelListing(forSubagent = false): string {
 		const all = peers();
 		const others = all.filter((peer) => peer.pid !== process.pid);
-		const head = ownSocket
+		let head = ownSocket
 			? `This session is ${selfToken(all)} — the name other Pi sessions use to message it (it is not listed below; a message to it would be a message to yourself).`
 			: "This session has no inbox, so other sessions cannot message it.";
+		if (forSubagent) {
+			head =
+				`You are a subagent of ${selfToken(all)}, the session that started you (it is not listed below; your ` +
+				"final report reaches it). A message you send goes out under its name; replies and notices reach it, " +
+				"not you.";
+		}
 		if (!others.length) {
 			return `${head}\n\nNo reachable agents — no other Pi or Claude Code session is running on this machine right now (peer messaging itself is available; a session appears here once it is started).`;
 		}
@@ -1267,7 +1379,7 @@ export default function (pi: ExtensionAPI) {
 	// --- lifecycle --------------------------------------------------------------------------------------------
 
 	pi.on("session_start", (_event, context) => {
-		if (process.env.PI_SUBAGENT_DEPTH) return;
+		if (SUBAGENT) return;
 		ctx = context;
 		if (!server) startInbox(context);
 	});
@@ -1293,31 +1405,63 @@ export default function (pi: ExtensionAPI) {
 		ctx = null;
 	});
 
+	// --- subagents ------------------------------------------------------------------------------------------------
+
+	// A subagent's request, handed over by subagents.ts: sent from here, or in a subagent passed on up.
+	const messenger: Messenger = {
+		async relay(context, raw, options) {
+			const request = parseMessagesRelay(raw);
+			if (!request) {
+				const unreadable: MessagesReply = { error: "The request was not readable. Nothing was sent." };
+				return JSON.stringify(unreadable);
+			}
+			const from = [options?.from, request.from].filter(Boolean).join(" › ") || "subagent";
+			if (SUBAGENT) return JSON.stringify(await throughParent(context, { ...request, from }));
+			try {
+				const text =
+					request.action === "list"
+						? modelListing(true)
+						: await send(request.to, request.message, request.notify_when_idle === true, from);
+				return JSON.stringify({ text } satisfies MessagesReply);
+			} catch (error) {
+				const reply: MessagesReply = { error: error instanceof Error ? error.message : String(error) };
+				return JSON.stringify(reply);
+			}
+		},
+	};
+	pi.events.on(MESSENGER_REQUEST, () => pi.events.emit(MESSENGER, messenger));
+	pi.events.emit(MESSENGER, messenger);
+
 	// --- tools, commands, rendering ---------------------------------------------------------------------------
 
 	pi.registerTool({
 		name: "list_agents",
 		label: "List Agents",
-		description: LIST_DESCRIPTION,
+		description: LIST_DESCRIPTION + (SUBAGENT ? SUBAGENT_NOTE : ""),
 		promptSnippet: "List the other Pi sessions on this machine you can send_message to",
 		parameters: ListParams,
-		async execute() {
-			return { content: [{ type: "text", text: modelListing() }], details: undefined };
+		async execute(_id, _params, _signal, _onUpdate, context) {
+			const text = SUBAGENT ? replyText(await throughParent(context, { action: "list" })) : modelListing();
+			return { content: [{ type: "text", text }], details: undefined };
 		},
 	});
 
 	pi.registerTool({
 		name: "send_message",
 		label: "Send Message",
-		description: SEND_DESCRIPTION,
+		description: SEND_DESCRIPTION + (SUBAGENT ? SUBAGENT_NOTE : ""),
 		promptSnippet: "Send a message to another Pi session on this machine (list_agents finds it)",
 		parameters: SendParams,
-		async execute(_id, params) {
+		async execute(_id, params, _signal, _onUpdate, context) {
 			const message = params.message ?? "";
 			if (!message.trim() && params.notify_when_idle !== true) {
 				throw new Error("The message is empty. Pass a message, or notify_when_idle: true for a pure subscription.");
 			}
-			const text = await send(params.to, message, params.notify_when_idle === true);
+			const notify = params.notify_when_idle === true;
+			const request: MessagesRelay = { action: "send", to: params.to, message, notify_when_idle: notify };
+			const text = SUBAGENT
+				? replyText(await throughParent(context, request))
+				: await send(params.to, message, notify);
 			return { content: [{ type: "text", text }], details: { to: params.to } };
 		},
 	});

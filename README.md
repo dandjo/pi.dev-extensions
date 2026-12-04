@@ -1398,10 +1398,16 @@ summary — not the conversation or its files.
     | socat - UNIX-CONNECT:"$PI_MESSAGING_SOCKET"
   ```
 
+- Subagents ([subagents](#subagents)) bind no inbox and never appear in the
+  list. Their `list_agents` and `send_message` go through the session that
+  started them: a message goes out under that session's name, replies and
+  notices reach that session, and that session gets a note of what was sent
+  for whom. A subagent of a subagent goes through to the session at the top.
+  The built-in `Explore` and `Plan` agents get neither tool.
 - Not ported: messages across machines (Remote Control, cloud), teammates and
   messages to subagents, permission-mode classes, and renaming by a peer.
-  Subagent processes bind no inbox, so they never appear in the list. Tested
-  on Linux; on native Windows the extension stays out (no tools, no warning).
+  Tested on Linux; on native Windows the extension stays out (no tools, no
+  warning).
 
 ## ask-user-question
 
@@ -1446,16 +1452,16 @@ final report comes back. Beyond Claude Code, you can write to a subagent,
 interrupt it, and answer its questions, and it stays alive after its report.
 
 - Agent types: the built-ins `general-purpose`, `Explore`, and `Plan` (the
-  last two without `edit` and `write`), and definitions in Claude Code's format
-  — Markdown with `name`, `description`, `tools`, `disallowedTools`, `model`,
-  `effort`, `maxTurns`, `skills`, `omitClaudeMd`, `background` — from
-  `~/.pi/agent/agents/` and the trusted project's `.pi/agents/`.
+  last two without `edit`, `write`, `list_agents`, and `send_message`), and
+  definitions in Claude Code's format — Markdown with `name`, `description`,
+  `tools`, `disallowedTools`, `model`, `effort`, `maxTurns`, `skills`,
+  `omitClaudeMd`, `background` — from `~/.pi/agent/agents/` and the trusted
+  project's `.pi/agents/`.
   [claude-code-agents](#claude-code-agents) adds Claude Code's directories.
 - A subagent gets the parent's active tools, narrowed by its definition, whose
   `tools` and `disallowedTools` name Pi tools (`read`, `bash`, …). It never
-  gets the cron tools, `list_agents`, or `send_message`, and subagents nest at
-  most three levels deep. MCP servers start in it only when its tools name an
-  MCP tool.
+  gets the cron tools, and subagents nest at most three levels deep. MCP
+  servers start in it only when its tools name an MCP tool.
 - A subagent's dialogs open in your session, one at a time, titled with the
   agent: the questions of `ask_user_question`, which it has where the session
   has a user interface, and an extension's confirmation. The questions look as
@@ -1463,6 +1469,10 @@ interrupt it, and answer its questions, and it stays alive after its report.
   [ask-user-question](#ask-user-question)). Without a user interface the
   dialogs are declined. Its notifications, status entries, and widgets stay
   with it.
+- A subagent's `list_agents` and `send_message` go through your session,
+  without a dialog: its message goes out under your session's name, replies
+  and notices come to your session, and your session gets a note of what the
+  subagent sent to whom (see [session-socket](#session-socket)).
 - Model: the call's `model`, else the definition's, else a default model,
   else the current one. The default model comes from a provider
   ([claude-code-agents](#claude-code-agents):

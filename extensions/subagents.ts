@@ -63,7 +63,9 @@
  *   three in the agent's transcript.
  * - A subagent's dialogs (ask_user_question, an extension's confirmation) open in this session, titled with the agent,
  *   one at a time; without a user interface here they are declined. Its ask_user_question questions come as one request
- *   (QUESTIONS_RELAY) and are shown by ask-user-question.ts in the dialog this session's own questions get.
+ *   (QUESTIONS_RELAY) and are shown by ask-user-question.ts in the dialog this session's own questions get. Its
+ *   list_agents and send_message come as one request each (MESSAGES_RELAY), which session-socket.ts here carries out
+ *   under this session's name, without a dialog.
  * - The agent call is drawn like Pi's own tools: its call as the title, while it runs its latest two tool calls, then
  *   the first line of its report with Pi's note on the lines that are hidden, and its figures last, as bash ends with
  *   "Took …"; the colour of the tool box shows the state. A background agent's report arrives as an [agent] block, as
@@ -78,8 +80,9 @@
  * - /agents lists the agent types and this session's subagents; /agents stop <id> stops a background one.
  *
  * The child process gets PI_SUBAGENT_DEPTH, PI_SUBAGENT_ID, and PI_SUBAGENT_TYPE, which the other extensions read to
- * behave as Claude Code does inside a subagent, and PI_SUBAGENT_QUESTIONS, which tells ask-user-question.ts that this
- * session takes its questions as one request.
+ * behave as Claude Code does inside a subagent, PI_SUBAGENT_QUESTIONS, which tells ask-user-question.ts that this
+ * session takes its questions as one request, and PI_SUBAGENT_MESSAGES, which tells session-socket.ts that this
+ * session takes its list_agents and send_message (MESSAGES_RELAY).
  *
  * A subagent whose run waits for a usage limit to reset (auto-continue.ts in its process) says so with the status entry
  * "auto-continue:wait"; the subagent then counts as waiting (waiting "limit", the entry's text in limit) until the
@@ -174,8 +177,11 @@ const FORK_NOTE =
 	"[You are a fork of the conversation above: a subagent that the agent in it started through its agent tool, with that conversation as your background. The requests in it were made to that agent, which is carrying them out: do not carry them out yourself, and do not start a fork. Your only task is the one below.]";
 const SESSIONS_ROOT = path.join(getAgentDir(), "subagents");
 
-/** Tools no subagent gets, whatever its definition lists (Claude Code's first filter, plus Pi's own equivalents). */
-const NEVER = new Set(["cron_create", "cron_delete", "cron_list", "list_agents", "send_message"]);
+/**
+ * Tools no subagent gets, whatever its definition lists: the cron tools, whose tasks would outlive it. Its list_agents
+ * and send_message go through this session (MESSAGES_RELAY).
+ */
+const NEVER = new Set(["cron_create", "cron_delete", "cron_list"]);
 /** The tool a subagent asks the user with: its dialogs open in the session that started it, when that one has a UI. */
 const ASK = "ask_user_question";
 /**
@@ -187,6 +193,17 @@ const ASK = "ask_user_question";
 const QUESTIONS_RELAY = "ask-user-question:relay:v1";
 interface Asker {
 	ask(ctx: ExtensionContext, relay: string, options?: { from?: string; signal?: AbortSignal }): Promise<string>;
+}
+/**
+ * A copy of MESSAGES_RELAY and Messenger from session-socket.ts, the contract between a subagent's list_agents and
+ * send_message and the session that started it: an editor request with this title carries the request as JSON in its
+ * prefill, and its value is the reply as JSON ({ unsupported: true } without a Messenger here). It needs no user
+ * interface and waits for no dialog. "session-socket:messenger" on the event bus carries the Messenger, at load and on
+ * every "session-socket:messenger-request". session-socket.ts carries the original: change them alike.
+ */
+const MESSAGES_RELAY = "session-socket:relay:v1";
+interface Messenger {
+	relay(ctx: ExtensionContext, relay: string, options?: { from?: string }): Promise<string>;
 }
 const READ_ONLY = new Set(["Explore", "Plan"]);
 const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -918,6 +935,9 @@ function resolveTools(
 		denied.add("edit");
 		denied.add("write");
 		denied.add("agent");
+		// Research only: no messages to other sessions, which could ask them for what this agent may not do.
+		denied.add("list_agents");
+		denied.add("send_message");
 	}
 	if (childDepth >= maxDepth()) denied.add("agent");
 	if (!canAsk) denied.add(ASK);
@@ -1356,6 +1376,7 @@ function spawnChild(meta: Meta, systemPromptFile: string, trusted: boolean, pare
 			PI_SUBAGENT_TYPE: meta.type,
 			PI_SUBAGENT_PARENT_SESSION: parentSession,
 			PI_SUBAGENT_QUESTIONS: "1",
+			PI_SUBAGENT_MESSAGES: "1",
 			...(meta.fork ? { PI_SUBAGENT_FORK: "1" } : {}),
 		},
 	});
@@ -1562,7 +1583,9 @@ function agentDirHints(cwd: string): { user: string[]; project: string[] } {
 }
 
 function toolsLabel(def: AgentDef): string {
-	if (READ_ONLY.has(def.name) && def.source === "built-in") return "All tools except edit, write";
+	if (READ_ONLY.has(def.name) && def.source === "built-in") {
+		return "All tools except edit, write, list_agents, send_message";
+	}
 	if (def.tools) return def.tools.join(", ");
 	if (def.disallowedTools) return `All tools except ${def.disallowedTools.join(", ")}`;
 	return "*";
@@ -1725,6 +1748,13 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.events.emit("ask-user-question:asker-request", undefined);
 
+	let messenger: Messenger | undefined;
+	pi.events.on("session-socket:messenger", (data) => {
+		const m = data as Messenger | undefined;
+		if (typeof m?.relay === "function") messenger = m;
+	});
+	pi.events.emit("session-socket:messenger-request", undefined);
+
 	const backgroundIds = new Set<string>();
 
 	function view(d: RunDetails, background: boolean): SubagentView {
@@ -1787,12 +1817,35 @@ export default function (pi: ExtensionAPI) {
 
 	let dialogs: Promise<void> = Promise.resolve();
 
+	/** Who a subagent is, for the questions and messages it hands to this session. */
+	const agentLabel = (child: Child) => {
+		const description = (child.meta.description ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+		return `${child.meta.type} agent${description ? `: ${description}` : ""}`;
+	};
+
 	/** Opens a subagent's dialog in this session and sends the answer back; one dialog at a time. */
 	function forwardDialog(child: Child, request: Record<string, unknown>): void {
 		const method = request.method;
 		// Notifications, status entries, and widgets of the subagent stay with it.
 		if (method !== "select" && method !== "confirm" && method !== "input" && method !== "editor") return;
 		const answer = (body: Record<string, unknown>) => send(child, { type: "extension_ui_response", id: request.id, ...body });
+		// Its list_agents and send_message: answered at once, with or without a user interface here.
+		if (method === "editor" && request.title === MESSAGES_RELAY) {
+			const ctx = currentCtx;
+			const relay = typeof request.prefill === "string" ? request.prefill : "";
+			const reply =
+				active && ctx && messenger
+					? messenger.relay(ctx, relay, { from: agentLabel(child) })
+					: Promise.resolve(JSON.stringify({ unsupported: true }));
+			reply.then(
+				(value) => answer({ value }),
+				(error) => {
+					const message = error instanceof Error ? error.message : String(error);
+					answer({ value: JSON.stringify({ error: message }) });
+				},
+			);
+			return;
+		}
 		const signal = child.dialogs.signal;
 		const title = `[${child.meta.type} agent] ${typeof request.title === "string" ? request.title : ""}`.trim();
 		const opts = { signal, ...(typeof request.timeout === "number" ? { timeout: request.timeout } : {}) };
@@ -1809,7 +1862,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			try {
 				if (method === "editor" && request.title === QUESTIONS_RELAY) {
-					const from = `${child.meta.type} agent${child.meta.description ? `: ${child.meta.description.replace(/\s+/g, " ").trim().slice(0, 80)}` : ""}`;
+					const from = agentLabel(child);
 					const value = asker ? await asker.ask(ctx, typeof request.prefill === "string" ? request.prefill : "", { from, signal }) : JSON.stringify({ unsupported: true });
 					answer({ value });
 					return;
