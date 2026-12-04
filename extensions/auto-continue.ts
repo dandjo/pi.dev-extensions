@@ -38,6 +38,13 @@
  *   that hits the limit again right after a reset waits again, at least two minutes; after three such hits in a row
  *   the named reset is no longer trusted (Gemini names one of seconds for a used-up daily quota), and the run tries
  *   again at intervals as without one.
+ * - A request refused because its login token was renewed while it ran ("OAuth token revoked", "OAuth access token
+ *   has expired") is sent again at once, without a wait. Pi's sessions and their subagents share one stored login,
+ *   and the process that renews it leaves the others with a token the provider no longer takes: Anthropic revokes the
+ *   old access token when the login is renewed. A provider that hands a child process a fixed token for a whole turn
+ *   (pi-claude-agent-sdk) gets the renewed one only with its next request. The failed request leaves the model's
+ *   context as at a limit, and a note says the run continues. One try per failure: a request that fails so again
+ *   right after its try ends the run with the error, and a compaction that fails so is not tried again.
  * - Whatever starts a run while the limit holds waits the same way after its first failed request: a subagent's
  *   report, a background wait's result, a message from another session, and a scheduled prompt. A
  *   subagent's own Pi process loads this extension as well, so the subagent waits and continues by itself. While a
@@ -74,12 +81,16 @@ const STATE_REQUEST = "auto-continue:state-request";
 const STATUS_KEY = "auto-continue";
 /** The status entry of a run that waits, in RPC mode only (subagents.ts reads it). */
 const WAIT_STATUS_KEY = "auto-continue:wait";
+/** The note of a request sent again after its login token was renewed. */
+const RENEWED_TYPE = "auto-continue:login";
 /** Carries a compaction's wait over /reload to the extension instance that follows. */
 const HANDOVER = Symbol.for("auto-continue:compaction");
 
 /** Errors of a used-up limit: plan and usage limits, quotas, and rate limits. */
 const LIMIT =
 	/hit your [^\n]*?limit|reached your [^\n]*?limit|usage[ _-]?limit|limit (?:reached|exceeded|exhausted)|quota|resource[ _-]?exhausted|exhausted your capacity|rate[ _-]?limit|too many (?:requests|tokens)|(?<![\w.])429(?![\w.])|retry delay|UsageLimitError/i;
+/** A login token renewed elsewhere while the request ran: revoked, or run out. */
+const RENEWED = /OAuth token (?:was )?revoked|OAuth (?:access )?token has expired/i;
 /** Credit and billing errors: without a reset time they never reset by themselves. */
 const BILLING =
 	/insufficient[ _-]?(?:credit|balance|funds|quota)|credit[ _-]?balance|out of (?:usage )?credits|payment required|(?<![\w.])402(?![\w.])|spend(?:ing)?[ _-]?limit|top[ -]?up|recharge|exceeded your current quota|plan and billing details/i;
@@ -359,6 +370,13 @@ interface NoteDetails {
 	compacted?: boolean;
 }
 
+/** What the note of a request sent again after its login token was renewed carries. */
+interface RenewedDetails {
+	/** When the request failed, and the error. */
+	at: number;
+	error: string;
+}
+
 /** The custom entry that marks a wait as ended by Pi quitting, not by Esc. */
 interface QuitMark {
 	quit: true;
@@ -434,6 +452,12 @@ function noteText(d: NoteDetails): string {
 		: `${reached}${reset} ${waited}, and the run continues now. ${NOTE}`;
 }
 
+function renewedText(d: RenewedDetails): string {
+	const failed = `The request at ${new Date(d.at).toISOString()} failed: its login token was renewed meanwhile`;
+	const again = "It is sent again with the renewed login, and the run continues now.";
+	return `${failed} (${d.error.trim()}). ${again} Continue the task you were on; do not repeat finished work.`;
+}
+
 export default function (pi: ExtensionAPI) {
 	const sources = new Map<string, PlanUsageSource>();
 	/** The headers of the run's last refused response, where the transport hands them over. */
@@ -442,6 +466,10 @@ export default function (pi: ExtensionAPI) {
 	let lastLimit: { text: string; at: number; headers?: Record<string, string> } | undefined;
 	/** A request a wait let go failed on the limit again. */
 	let hitAgain = false;
+	/** The run's last request failed on a renewed login token, until agent_before_settle takes it. */
+	let lastRenewed: RenewedDetails | undefined;
+	/** Such a request was sent again, and no request has gone through since. */
+	let renewedTried = false;
 	/** The limit hits of the session's runs. */
 	const runTries: Tries = { hits: 0, probes: 0, firstAt: 0 };
 	/** Set when a wait let its request go, until that request ends. */
@@ -707,6 +735,15 @@ export default function (pi: ExtensionAPI) {
 		return box;
 	});
 
+	pi.registerMessageRenderer<RenewedDetails>(RENEWED_TYPE, (message, { outputPad }, theme) => {
+		const d = message.details;
+		const at = d ? ` at ${when(d.at)}` : "";
+		const line = `Login renewed during the request${at} · sent again with the renewed login`;
+		const box = new Box(outputPad, 1, (t) => theme.bg("customMessageBg", t));
+		box.addChild(new Text(theme.fg("dim", `› ${line}`), 0, 0));
+		return box;
+	});
+
 	pi.events.on("plan-usage:source", (data) => {
 		const offered = data as PlanUsageSource | undefined;
 		if (typeof offered?.id === "string" && typeof offered.snapshot === "function" && typeof offered.appliesTo === "function") {
@@ -720,6 +757,8 @@ export default function (pi: ExtensionAPI) {
 		lastLimit = undefined;
 		refused = undefined;
 		hitAgain = false;
+		lastRenewed = undefined;
+		renewedTried = false;
 		runTries.hits = 0;
 		runTries.probes = 0;
 		released = false;
@@ -867,9 +906,13 @@ export default function (pi: ExtensionAPI) {
 		}
 		lastLimit = undefined;
 		hitAgain = false;
+		const renewed = message.stopReason === "error" && RENEWED.test(text);
+		lastRenewed = renewed ? { at: Date.now(), error: text } : undefined;
 		if (message.stopReason !== "aborted") {
 			runTries.hits = 0;
 			runTries.probes = 0;
+			// A request that went through: a later renewal gets a try of its own.
+			if (message.stopReason !== "error") renewedTried = false;
 		}
 	});
 
@@ -877,9 +920,12 @@ export default function (pi: ExtensionAPI) {
 		ctxRef = ctx;
 		const hit = lastLimit;
 		const again = hitAgain;
+		// A request that failed so again right after its try ends the run with the error.
+		const renewed = renewedTried ? undefined : lastRenewed;
 		lastLimit = undefined;
 		hitAgain = false;
-		if (event.outcome !== "error" || !hit) return undefined;
+		lastRenewed = undefined;
+		if (event.outcome !== "error" || (!hit && !renewed)) return undefined;
 		const messages = event.context.contextMessages;
 		const last = messages[messages.length - 1];
 		if (!last || last.role !== "assistant" || last.stopReason !== "error") return undefined;
@@ -889,6 +935,25 @@ export default function (pi: ExtensionAPI) {
 		const entry = [...event.context.contextEntries].reverse().find((e) => e.messages.some(same));
 		if (!entry) return undefined;
 
+		if (renewed) {
+			// No wait: the next request gets the renewed token.
+			renewedTried = true;
+			return {
+				entries: [
+					...event.entries,
+					{ type: "context_edit", targetId: entry.sourceEntry.id, replacement: null },
+					{
+						type: "custom_message",
+						customType: RENEWED_TYPE,
+						content: renewedText(renewed),
+						display: true,
+						details: renewed,
+					},
+				],
+				continue: true,
+			};
+		}
+		if (!hit) return undefined;
 		const wait = waitFor(ctx, hit, runTries, again, RUN_WORDS);
 		if (!wait) return undefined;
 		armed = wait;
@@ -914,6 +979,8 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_settled", () => {
 		armed = undefined;
+		lastRenewed = undefined;
+		renewedTried = false;
 		setWaiting(false);
 	});
 
