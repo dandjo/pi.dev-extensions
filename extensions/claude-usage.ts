@@ -4,9 +4,9 @@
  *
  * Rows: the 5h session, the 7d week, and model-scoped weekly windows such as Fable, each with its local reset time,
  * and the usage credits while they are enabled or anything was spent. Without a usable answer, a single "Limits" row
- * says why (loading, rate limited, no token, …). Without Pi's Anthropic login on a Claude subscription there are no
- * rows and no requests at all, so a user of another provider, or of an Anthropic API key (which has no plan limits),
- * sees nothing of this. While the session's model is not a Claude model (or it has none), the rows are hidden as well;
+ * says why (loading, rate limited, no token, …). Without Claude Code's claude.ai login there are no rows and no
+ * requests at all, so a user of another provider, or of an Anthropic API key (which has no plan limits), sees nothing
+ * of this. While the session's model is not a Claude model (or it has none), the rows are hidden as well;
  * the limits are still fetched, so they stand there as soon as a Claude model is chosen again. With PI_OFFLINE set,
  * the rows show what another session fetched last, and this one fetches nothing.
  *
@@ -17,10 +17,13 @@
  * fetched in the background so a render never waits on the network, and only while the status line shows the rows.
  * The endpoint is rate-limited per account, so all pi sessions share one answer through CACHE_FILE: whichever
  * session takes the lock asks, at most every USAGE_TTL_MS, and the others read the file. The OAuth access token is
- * Pi's own Anthropic login (/login, Anthropic, Claude subscription), not Claude Code's that the claude-bridge provider
- * (pi-claude-bridge) runs on, as ctx.modelRegistry.getProviderAuth("anthropic") hands it out: Pi renews a token
- * that ran out before it does. Without a usable login the Limits row names /login. The token is never written to the
- * cache and never refreshed here.
+ * Claude Code's login, the one the claude-bridge provider (pi-claude-bridge) runs on (Pi's own Anthropic login is not
+ * used), from claude-code-login.ts ("claude-code-login:source" on the event bus), which has Claude Code renew it once
+ * it ran out after hours without a prompt. Without a usable login the Limits row names /login, where Claude Code signs
+ * in (a login that reached its time limit always needs it); after a sign-in there ("claude-code-login:changed") the
+ * limits of the new account are fetched at once, past the five-minute rule. Without that extension the token is read
+ * here, without renewal, and the rows wait until a prompt renews it. The token is never written to the cache and never
+ * refreshed here: rotating it would invalidate the refresh token behind Claude Code's back.
  *
  * Between the fetches, every response of the claude-bridge and anthropic providers updates the 5h and 7d windows from
  * its anthropic-ratelimit-unified-* headers (after_provider_response; pi-claude-bridge rebuilds them from Claude
@@ -34,10 +37,13 @@
  * claude-remote-control.ts hands the limits to the Claude app that way.
  */
 
-import { type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
 
 const SECTION_ID = "claude-usage";
 const POLL_MS = 10_000;
@@ -164,35 +170,61 @@ function fmtMoney(minor: number, places: number, currency: string): string {
 	}
 }
 
-/** What the login lookup needs of ctx.modelRegistry. */
-type AuthRegistry = Pick<ExtensionContext["modelRegistry"], "getProviderAuth">;
+/** A token that runs out within this margin counts as run out. */
+const MARGIN_MS = 60_000;
+
+function claudeDir(): string {
+	return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+}
+
+const execFileAsync = promisify(execFile);
 
 /**
- * Pi's Anthropic login: the OAuth access token, or why there is none: "none" without a login, "api-key" for an
- * Anthropic API key (no claude.ai login, no plan limits), "failed" when Pi could not hand the token out (its renewal
- * failed, for one).
+ * Claude Code's stored login, the JSON with claudeAiOauth, or undefined. On macOS Claude Code keeps it in the login
+ * keychain as the generic password "Claude Code-credentials" (with CLAUDE_CONFIG_DIR set, followed by "-" and the first
+ * eight hex digits of that directory's SHA-256), and .credentials.json is only its fallback; elsewhere the file is the
+ * store. macOS 26 prints a password with non-ASCII content as hex, which is decoded here.
+ * claude-code-login.ts, claude-remote-control.ts carry a copy of this function: change them alike.
  */
-type AnthropicLogin = { token: string } | { reason: "none" | "api-key" | "failed" };
-
-/**
- * Pi's own Anthropic login (/login, Anthropic, Claude subscription), not Claude Code's that claude-bridge runs on, as
- * getProviderAuth("anthropic") resolves it: Pi renews a stored OAuth token that runs out before it hands it over, so
- * the token is valid, and it is never refreshed here. The token is never printed and never written anywhere.
- * claude-remote-control.ts carries a copy of this function: change them alike.
- */
-async function anthropicLogin(registry: AuthRegistry | null | undefined): Promise<AnthropicLogin> {
-	if (!registry) return { reason: "none" };
-	let resolved: Awaited<ReturnType<AuthRegistry["getProviderAuth"]>>;
-	try {
-		resolved = await registry.getProviderAuth("anthropic");
-	} catch {
-		return { reason: "failed" };
+async function claudeCodeCredentials(): Promise<any> {
+	if (process.platform === "darwin") {
+		const dir = process.env.CLAUDE_CONFIG_DIR;
+		const suffix = dir ? `-${createHash("sha256").update(dir).digest("hex").slice(0, 8)}` : "";
+		try {
+			const { stdout } = await execFileAsync(
+				"/usr/bin/security",
+				["find-generic-password", "-s", `Claude Code-credentials${suffix}`, "-w"],
+				{ timeout: 5_000 },
+			);
+			const raw = stdout.trim();
+			const parsed = JSON.parse(/^(?:[0-9a-f]{2})+$/i.test(raw) ? Buffer.from(raw, "hex").toString("utf8") : raw);
+			if (parsed?.claudeAiOauth) return parsed;
+		} catch {
+			// no keychain item: the file
+		}
 	}
-	if (!resolved) return { reason: "none" };
-	if (!resolved.source?.toLowerCase().includes("oauth")) return { reason: "api-key" };
-	const authorization = Object.entries(resolved.auth.headers ?? {}).find(([name]) => name.toLowerCase() === "authorization")?.[1];
-	const token = resolved.auth.apiKey || (typeof authorization === "string" ? authorization.match(/^Bearer\s+(.+)$/i)?.[1] : undefined);
-	return token ? { token } : { reason: "failed" };
+	try {
+		return JSON.parse(await readFile(path.join(claudeDir(), ".credentials.json"), "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Claude Code's claude.ai login as it is stored, without a renewal: its access token while it is valid for at least
+ * another minute, else why there is none. The token is never printed and never written anywhere.
+ * claude-code-login.ts, claude-remote-control.ts carry a copy of this function: change them alike.
+ */
+async function claudeCodeLogin(): Promise<ClaudeCodeToken> {
+	try {
+		const o = (await claudeCodeCredentials())?.claudeAiOauth;
+		if (!o) return { reason: "none" };
+		const access = typeof o.accessToken === "string" ? o.accessToken : "";
+		if (access && (!o.expiresAt || o.expiresAt > Date.now() + MARGIN_MS)) return { value: access };
+		return { reason: o.loginEnded || typeof o.refreshToken !== "string" || !o.refreshToken ? "ended" : "expired" };
+	} catch {
+		return { reason: "none" };
+	}
 }
 
 /**
@@ -314,10 +346,25 @@ function withHeaderWindows(base: UsageSnapshot | null | undefined, windows: Head
 	return { fetchedAt: Date.now(), limits, credits: base?.credits ?? null, answer };
 }
 
-async function fetchUsage(registry: AuthRegistry | null): Promise<{ snapshot: UsageSnapshot } | { error: string }> {
-	const login = await anthropicLogin(registry);
-	if (!("token" in login)) return { error: login.reason === "failed" ? "no valid login: /login" : "no Claude subscription login: /login" };
-	const token = login.token;
+/**
+ * The token for the usage endpoint from claude-code-login.ts, or an error for the Limits row; without the extension
+ * the token is read here, and a run-out login is not renewed.
+ */
+async function usageToken(login: ClaudeCodeLoginSource | null): Promise<{ value: string } | { error: string }> {
+	const token = login ? await login.token() : await claudeCodeLogin();
+	if ("value" in token) return { value: token.value };
+	if (token.reason === "ended") return { error: "Claude Code's login ended: /login, Claude Code" };
+	if (token.reason === "none") return { error: "no Claude Code login: /login, Claude Code" };
+	if (login) return { error: "Claude Code's login could not be renewed" };
+	return { error: "Claude Code's login ran out: the next prompt renews it" };
+}
+
+type UsageResult = { snapshot: UsageSnapshot } | { error: string };
+
+async function fetchUsage(login: ClaudeCodeLoginSource | null): Promise<UsageResult> {
+	const got = await usageToken(login);
+	if ("error" in got) return got;
+	const token = got.value;
 	let res: Response;
 	try {
 		res = await fetch(USAGE_URL, {
@@ -407,6 +454,20 @@ function separator(theme: Theme): string {
 	return theme.fg("dim", " | ");
 }
 
+// A copy of ClaudeCodeLoginSource from claude-code-login.ts, the event-bus contract between the two: change both alike.
+/** What "claude-code-login:source" carries. */
+interface ClaudeCodeLoginSource {
+	/**
+	 * Claude Code's claude.ai access token, valid for at least another minute; a run-out login is renewed by Claude
+	 * Code first. Without a token, reason says why: "none" without a claude.ai login, "ended" for one that reached its
+	 * time limit (it needs a new sign-in), "expired" for a run-out one that could not be renewed now. Never rejects.
+	 */
+	token(): Promise<ClaudeCodeToken>;
+}
+
+/** Claude Code's login as the extensions read it: its token, or why there is none (see ClaudeCodeLoginSource). */
+type ClaudeCodeToken = { value: string; renewed?: boolean } | { reason: "none" | "ended" | "expired" };
+
 // A copy of StatuslineSection from statusline.ts, the event-bus contract between the two: change both alike.
 /** Rows another extension adds below line 2 ("statusline:section" on the event bus). */
 interface StatuslineSection {
@@ -424,23 +485,18 @@ export default function (pi: ExtensionAPI) {
 	let loggedIn: boolean | undefined;
 	/** Whether the session's model is a Claude model; false hides the rows, the requests go on. */
 	let claudeModel = false;
-	/** Pi's model registry, from the latest event; it resolves Pi's Anthropic login. */
-	let registry: AuthRegistry | null = null;
-	/** Whether there is a login with plan limits (a usable one or not), kept LOGIN_CHECK_MS. */
+	/** claude-code-login.ts, once it answered; without it a run-out login is not renewed here. */
+	let loginSource: ClaudeCodeLoginSource | null = null;
+	/** Set once Claude Code was signed in anew: the next refresh asks past the five-minute rule. */
+	let accountChanged = false;
+	/** Whether there is a claude.ai login (a usable one or not), kept LOGIN_CHECK_MS for a macOS keychain. */
 	let loginCheck: { at: number; present: boolean } | undefined;
 
-	const useRegistry = (ctx: ExtensionContext) => {
-		const current = ctx.modelRegistry;
-		if (current === registry) return;
-		registry = current;
-		loginCheck = undefined;
-	};
-
-	/** Whether there is a Claude subscription login in Pi at all, usable or not: an API key and no login are not. */
+	/** Whether Claude Code has a claude.ai login at all, usable or not: an API key and no login are not. */
 	async function hasPlanLogin(): Promise<boolean> {
 		if (loginCheck && Date.now() - loginCheck.at < LOGIN_CHECK_MS) return loginCheck.present;
-		const login = await anthropicLogin(registry);
-		const present = "token" in login || login.reason === "failed";
+		const login = await claudeCodeLogin();
+		const present = "value" in login || login.reason !== "none";
 		loginCheck = { at: Date.now(), present };
 		return present;
 	}
@@ -484,15 +540,16 @@ export default function (pi: ExtensionAPI) {
 			if (!login) return;
 			if (adopt(await readState())) changed();
 			if (process.env.PI_OFFLINE) return;
-			if (Date.now() - (state?.attemptAt ?? 0) < USAGE_TTL_MS) return;
+			if (!accountChanged && Date.now() - (state?.attemptAt ?? 0) < USAGE_TTL_MS) return;
 
 			lock = await acquireLock();
 			if (lock === "busy") return; // the other session's answer arrives through the cache
 			if (lock === "acquired") {
 				// Another session may have finished between the read above and the lock
 				if (adopt(await readState())) changed();
-				if (Date.now() - (state?.attemptAt ?? 0) < USAGE_TTL_MS) return;
+				if (!accountChanged && Date.now() - (state?.attemptAt ?? 0) < USAGE_TTL_MS) return;
 			}
+			accountChanged = false;
 
 			const save = async (next: Omit<UsageState, "updatedAt">) => {
 				state = { ...next, updatedAt: Date.now() };
@@ -503,7 +560,7 @@ export default function (pi: ExtensionAPI) {
 			const attemptAt = Date.now();
 			const previous = state?.snapshot ?? null;
 			await save({ attemptAt, snapshot: previous, error: null });
-			const result = await fetchUsage(registry);
+			const result = await fetchUsage(loginSource);
 			await save(
 				"snapshot" in result
 					? { attemptAt, snapshot: result.snapshot, error: null }
@@ -588,12 +645,22 @@ export default function (pi: ExtensionAPI) {
 	// A restored session fires no model_select, so session_start reads the model as well
 	pi.on("session_start", (_event, ctx) => {
 		live = true;
-		useRegistry(ctx);
 		modelChanged(ctx.model);
 	});
-	pi.on("model_select", (event, ctx) => {
-		useRegistry(ctx);
+	pi.on("model_select", (event) => {
 		modelChanged(event.model);
+	});
+
+	pi.events.on("claude-code-login:source", (data) => {
+		loginSource = data as ClaudeCodeLoginSource;
+	});
+	pi.events.emit("claude-code-login:source-request", undefined);
+	// Claude Code was signed in anew, perhaps with another account: its limits at once
+	pi.events.on("claude-code-login:changed", () => {
+		accountChanged = true;
+		loginCheck = undefined;
+		polledAt = 0;
+		void refreshUsage().catch(() => {});
 	});
 
 	/** The windows of a response's headers into the state and the shared answer. */
@@ -614,7 +681,6 @@ export default function (pi: ExtensionAPI) {
 	// pi-claude-bridge passes Claude Code's rate-limit events on as these headers; the anthropic provider has them
 	// from the API itself.
 	pi.on("after_provider_response", (event, ctx) => {
-		useRegistry(ctx);
 		const provider = ctx.model?.provider;
 		if (provider !== "claude-bridge" && provider !== "anthropic") return;
 		const windows = headerWindows(event.headers);

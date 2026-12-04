@@ -51,14 +51,17 @@ agent definitions and run them in Pi, whichever model answers.
 | :-------------------------- | :---------------------------------------------------------------------------------------- | :--------------------------------------------------------------- |
 | `claude-code-agents.ts`     | Adds Claude Code's agent definitions, tool names, and model families to `agent`           | `subagents.ts`                                                   |
 
-**The Claude subscription** (`claude-*`). They need Pi's Anthropic login on a
-Claude subscription (`/login`) and show nothing without one; Remote Control
-connects only while a Claude model is active.
+**The Claude subscription** (`claude-*`). They work on Claude Code's login
+on a Claude subscription, the one the `claude-bridge` provider runs on:
+`claude-code-login.ts` signs it in from `/login`, and the other two show
+nothing without it. Remote Control connects only while a Claude model is
+active.
 
 | Extension                   | What it does                                                                              | Needs                                                            |
 | :-------------------------- | :---------------------------------------------------------------------------------------- | :--------------------------------------------------------------- |
-| `claude-usage.ts`           | Adds the Claude subscription limits and usage credits to the status line                  | `statusline.ts`, Pi's Anthropic login                            |
-| `claude-remote-control.ts`  | `/remote-control`: drive the session from the Claude app and claude.ai/code               | A Claude model, Pi's Anthropic login, `pi-claude-bridge`         |
+| `claude-code-login.ts`      | Adds Claude Code to `/login`: signs in the login the Claude models run on, renews it      | `pi-claude-bridge`, or Claude Code on the PATH                   |
+| `claude-usage.ts`           | Adds the Claude subscription limits and usage credits to the status line                  | `statusline.ts`, Claude Code's login                             |
+| `claude-remote-control.ts`  | `/remote-control`: drive the session from the Claude app and claude.ai/code               | A Claude model, Claude Code's login, `pi-claude-bridge`          |
 
 **The claude-bridge provider** (`claude-sdk-*`). They work on
 `pi-claude-bridge` and do nothing without it.
@@ -72,25 +75,26 @@ connects only while a Claude model is active.
 Every extension is a single file that works on its own. Code that several of
 them need — the [small model](#small-model) choice, the overlay frame,
 Claude Code's tool names, the instances and tokens of `gitlab.json` and
-`openproject.json`, the lookup of Pi's Anthropic login — is copied into each of
-them, with a note that names the other copies. What one extension does for
+`openproject.json`, the reading of Claude Code's login — is copied into each
+of them, with a note that names the other copies. What one extension does for
 others while Pi runs goes through Pi's event bus instead:
 [claude-usage](#claude-usage) hands the plan limits to
-`claude-remote-control.ts`, which goes without them when that file is missing.
+`claude-remote-control.ts`, which goes without them when that file is missing,
+and [claude-code-login](#claude-code-login) hands both a login it renewed.
 `web_search` comes from the npm package `pi-web-access`; see
 [Web search](#web-search).
 
 ## Set up Pi
 
 Follow the steps in order — together they are the complete setup: Pi itself,
-the Claude subscription, all thirty-two extensions, and the browser
+the Claude subscription, all thirty-three extensions, and the browser
 connection. Every step except the Chrome switch in step 4 is a shell command,
 so an agent can carry them out as well.
 
 What you need first:
 
-- A Claude subscription (Pro or Max), and Claude Code to sign in to it
-  (`npm install -g @anthropic-ai/claude-code`); step 2 signs it and Pi in
+- A Claude subscription (Pro or Max). Claude Code, which runs the Claude
+  models, comes with `pi-claude-bridge` in step 2 and signs in after step 3
 - Google Chrome 144 or newer, for the browser connection
 
 ### 1. Install Pi
@@ -106,8 +110,8 @@ pi --version
 
 The installer pins Pi's dependencies and can install Node.js 22.19 or newer,
 which Pi needs. `pi update` updates Pi later. The Quickstart's "Choose a
-model" step (`/login`) is part of step 2 below, which connects Pi to your
-Claude subscription.
+model" step (`/login`) is part of steps 2 and 3 below, which connect Pi to
+your Claude subscription.
 
 ### 2. Run Claude on your subscription
 
@@ -115,13 +119,14 @@ Claude subscription.
 pi install npm:pi-claude-bridge
 ```
 
-The package runs Claude models through Claude Code on Claude Code's own
-login, so requests count against your subscription, not API billing. Sign
-Claude Code in once with `claude auth login`; Claude Code keeps the login,
-renews it by itself, and every Claude Code process the package starts uses it.
-Sign Pi in as well: start `pi`, run `/login`, and pick Anthropic (Claude
-Pro/Max). Pi keeps that login in `~/.pi/agent/auth.json` for the plan limits
-of the status line and for Remote Control. On a Max plan,
+The package runs Claude models through Claude Code, the one the Claude Agent
+SDK brings along, on Claude Code's own login, so requests count against your
+subscription, not API billing. Claude Code keeps the login in
+`~/.claude/.credentials.json` (on macOS in the keychain), renews it by itself,
+and every Claude Code process the package starts uses it; the plan limits of
+the status line and Remote Control use it too. Step 3 signs it in from Pi's
+`/login` ([claude-code-login](#claude-code-login)); a Claude Code that is
+signed in already needs nothing. On a Max plan,
 `~/.pi/agent/claude-bridge.json` with `{"provider": {"plan": "max"}}` gives
 Opus 4.6 its 1M context. Make the provider the default in
 `~/.pi/agent/settings.json`, next to the `packages` entry the install wrote:
@@ -186,12 +191,17 @@ Install this repository as a Pi package:
 pi install git:github.com/dandjo/pi.dev-extensions
 ```
 
-Pi clones it into `~/.pi/agent/git/` and loads all thirty-two extensions
+Pi clones it into `~/.pi/agent/git/` and loads all thirty-three extensions
 from there; `pi list` shows the package. [package-update](#package-update)
 brings new versions at every start, new and renamed extensions included, and
 reloads Pi once it is idle; `/update` fetches them at once. There is no build
 step and no `npm install`: the extensions import only packages Pi provides
 itself. Each file stands on its own; `pi config` turns single ones off.
+
+Sign Claude Code in next, unless it is already: start `pi`, run `/login`, and
+choose Claude Code. Claude Code opens its sign-in page in your browser; over
+SSH, open the link the dialog shows and paste the code its page shows. See
+[claude-code-login](#claude-code-login).
 
 Then add web search, pinned to the tested version, and configure it as
 [Web search](#web-search) describes:
@@ -310,7 +320,7 @@ needs nothing. What changes with a provider other than Claude:
 
 - The groups of the extension table tell what keeps working: all but the
   Claude subscription and the `claude-bridge` provider groups.
-  `claude-usage.ts` shows nothing without Pi's Anthropic login on a Claude
+  `claude-usage.ts` shows nothing without Claude Code's login on a Claude
   subscription, `claude-remote-control.ts` connects only while a Claude model
   is active, and the `claude-sdk-*` files do nothing without
   `pi-claude-bridge`.
@@ -416,6 +426,58 @@ decides what happens. A click on `↻ … scheduled` opens the
 [task manager](#scheduled-tasks), one on `↓ to manage` moves into the
 [agent panel](#background-agents).
 
+## claude-code-login
+
+Signs in the login the Claude models run on, from Pi's `/login`, and keeps it
+usable for the extensions that need it while no prompt runs:
+[claude-usage](#claude-usage) for the plan limits and
+[claude-remote-control](#claude-remote-control) for its connection.
+
+The `claude-bridge` provider runs every prompt in Claude Code, the program the
+Claude Agent SDK of `pi-claude-bridge` brings, so no Claude Code of its own
+needs installing. Claude Code runs on its own claude.ai login, kept in
+`~/.claude/.credentials.json` (on macOS in the login keychain); Pi's
+Anthropic login (`/login`, Anthropic) never reaches it.
+
+- `/login`, then Claude Code, runs `claude auth login` with that Claude Code
+  (else `claude` on the PATH) in Pi's login dialog. Claude Code opens its
+  sign-in page in the browser and takes the answer on this machine, so
+  nothing needs typing in Pi. Where the browser cannot reach this machine
+  (over SSH), open the link the dialog shows; its page shows a code to paste
+  into the dialog. A code Claude Code refuses ends the sign-in with what it
+  said, and `/login` starts anew. Esc cancels; a cancelled or failed sign-in
+  leaves the login as it was.
+- Afterwards a line names the account and its plan. Signing in with another
+  account moves every session to it with its next request, without a
+  restart, and the plan limits of the new account are fetched at once.
+- Pi keeps only a placeholder for the entry in `~/.pi/agent/auth.json`, no
+  token: the login stays Claude Code's, and Claude Code alone renews it. A
+  copy in Pi would be renewed by both, and as every renewal replaces the
+  refresh token, one of the copies would be left dead. So Pi's `/logout`
+  removes only the placeholder, and Pi's list marks the entry as logged in
+  by it; `claude auth logout` ends the login itself.
+- Claude Code renews its token only with a request, so after about eight
+  hours without a prompt it has run out. When the status line or Remote
+  Control needs it then, a short Claude Code process asks for the usage, a
+  request without a model call, which Claude Code sends only after renewing
+  the token under its own lock. One such renewal runs at a time; the next
+  waits five minutes, after a failed one twice as long each time, up to an
+  hour. A login that reached its time limit cannot be renewed and needs
+  `/login` again.
+- A prompt or a compaction that fails because Claude Code's login cannot be
+  used (`Failed to authenticate`, `Not logged in · Please run /login`, …)
+  gets a note below the error: Claude Code's own "/login" means its login,
+  which here is `/login`, then Claude Code.
+- `CLAUDE_CODE_OAUTH_TOKEN` in Pi's environment outranks the stored login for
+  the prompts; a sign-in then warns that they keep running on that token's
+  account.
+- Other extensions reach the token through the event bus:
+  `claude-code-login:source` carries a source with `token()`, at load and on
+  every `claude-code-login:source-request`, and `claude-code-login:changed`
+  follows every sign-in. Without this file, claude-usage and
+  claude-remote-control read Claude Code's login themselves, without the
+  renewal.
+
 ## claude-usage
 
 Adds the Claude subscription limits to the [status line](#statusline): the
@@ -430,11 +492,11 @@ them. The endpoint is rate-limited per account, so all Pi
 sessions share one answer through `~/.cache/pi-statusline/usage.json`: one
 session at a time asks, at most every five minutes, and the others read the
 file, so a new session shows the limits right away. The access token is
-Pi's own Anthropic login (`/login`, Anthropic (Claude Pro/Max)), not Claude
-Code's that the `claude-bridge` provider runs on, as Pi hands it to
-extensions: Pi renews a token that ran out before it hands it over, also after
-hours without a prompt. The token is never refreshed here and never written to
-the cache.
+Claude Code's login, the one the `claude-bridge` provider runs on, from
+[claude-code-login](#claude-code-login), which has Claude Code renew a token
+that ran out after hours without a prompt; without that file the rows wait
+for the next prompt to renew it. The token is never refreshed here and never
+written to the cache.
 
 Between the fetches, every response of the providers `claude-bridge` and
 `anthropic` updates the `5h` and `7d` rows from its
@@ -442,10 +504,10 @@ Between the fetches, every response of the providers `claude-bridge` and
 from Claude Code's rate-limit events, and the shared answer with them, so the
 rows follow each response. The fetches stay for the start, for idle times, and
 for what the headers lack: the model-scoped windows and the usage credits.
-After `/login` with another account the rows follow it with the next response
-and the next fetch.
+After `/login` with Claude Code and another account, the limits of the new
+account are fetched at once.
 
-Without Pi's Anthropic login there are no rows and no requests, and neither
+Without Claude Code's login there are no rows and no requests, and neither
 with an Anthropic API key, which has no plan limits: someone on another
 provider sees nothing of this. While the session's model is not a Claude
 model — any model of the providers `claude-bridge` and `anthropic`, elsewhere
@@ -474,8 +536,10 @@ time of the next attempt.
 | :-------------------------- | :----------------------------------------- |
 | `loading…`                  | The first answer is on its way             |
 | `⚠ rate limited (HTTP 429)` | The endpoint turned the request away       |
-| `⚠ no valid login: /login`  | Pi could not hand out its Anthropic login: its renewal failed |
-| `⚠ no Claude subscription login: /login` | The login went away since the last check (`/logout`) |
+| `⚠ Claude Code's login ended: /login, Claude Code` | The login reached its time limit: it needs a new sign-in |
+| `⚠ no Claude Code login: /login, Claude Code` | The login went away since the last check (`claude auth logout`) |
+| `⚠ Claude Code's login could not be renewed` | The token ran out, and Claude Code could not renew it |
+| `⚠ Claude Code's login ran out: the next prompt renews it` | The token ran out, and `claude-code-login.ts` is not loaded |
 | `⚠ HTTP 401`                | The endpoint rejected the token            |
 | `⚠ endpoint unreachable`    | Offline, or no answer within 10 seconds    |
 
@@ -1984,18 +2048,19 @@ and you can work on from there while Pi keeps running on your machine.
     request failed with "not supported in this context". The copy passes all
     four on.
 - Login: a claude.ai OAuth token with the `user:sessions:claude_code` scope:
-  Pi's own Anthropic login (`/login`, Anthropic (Claude Pro/Max)), not Claude
-  Code's that the `claude-bridge` provider runs on. An Anthropic API key
-  cannot open Remote Control sessions; `/rc` then says so. The token is read
-  fresh for every request and never refreshed here. Remote Control needs a
-  Claude model: without one, `/rc` declines, and switching to another model
+  Claude Code's login, the one the `claude-bridge` provider runs on, from
+  [claude-code-login](#claude-code-login). Without one, as with only an
+  Anthropic API key, `/rc` names `/login`, then Claude Code. The token is
+  read fresh for every request and never refreshed here. Remote Control needs
+  a Claude model: without one, `/rc` declines, and switching to another model
   disconnects.
   Remote Control needs a Pro, Max, Team, or Enterprise plan; on Team and
   Enterprise an owner must allow it in the Claude Code admin settings.
-- Overnight: Pi renews a login that ran out before it hands it over, so the
-  four-hourly renewal of the connection works after hours without a prompt
-  too. A renewal that keeps failing for five minutes goes into the session log
-  with its reason, and so does the reconnect after it.
+- Overnight: claude-code-login has Claude Code renew a login that ran out, so
+  the four-hourly renewal of the connection works after hours without a
+  prompt too; without that file it waits for the next prompt. A renewal that
+  keeps failing for five minutes goes into the session log with its reason,
+  and so does the reconnect after it.
 - While connected, the conversation is stored on Anthropic's servers under the
   claude.ai data policy; execution and files stay on your machine, and the
   session only makes outbound HTTPS requests. Disconnecting and quitting
@@ -2237,7 +2302,7 @@ you send a prompt.
   login, and the process that renews it leaves the others with a token the
   provider no longer takes: Anthropic revokes the old access token when the
   login is renewed. A provider that hands a child process a fixed token for a
-  whole turn (pi-claude-agent-sdk) gets the renewed one only with its next
+  whole turn gets the renewed one only with its next
   request, so a long subagent run would otherwise end with the error. The
   failed request leaves the model's context as at a limit, and a note says
   the run continues: `Login renewed during the request at 15:47 · sent again

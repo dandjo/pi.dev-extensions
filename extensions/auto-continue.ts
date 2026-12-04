@@ -42,8 +42,8 @@
  *   has expired") is sent again at once, without a wait. Pi's sessions and their subagents share one stored login,
  *   and the process that renews it leaves the others with a token the provider no longer takes: Anthropic revokes the
  *   old access token when the login is renewed. A provider that hands a child process a fixed token for a whole turn
- *   (pi-claude-agent-sdk) gets the renewed one only with its next request. The failed request leaves the model's
- *   context as at a limit, and a note says the run continues. One try per failure: a request that fails so again
+ *   gets the renewed one only with its next request. The failed request leaves the model's context as at a limit,
+ *   and a note says the run continues. One try per failure: a request that fails so again
  *   right after its try ends the run with the error, and a compaction that fails so is not tried again.
  * - Whatever starts a run while the limit holds waits the same way after its first failed request: a subagent's
  *   report, a background wait's result, a message from another session, and a scheduled prompt. A

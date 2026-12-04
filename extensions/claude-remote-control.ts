@@ -61,12 +61,15 @@
  *   bundle has no shape for is left out, and /rc warns about it. The bundle is also checked without loading it
  *   (bridgeCheck) when Pi starts or reloads while a Claude model is active, and when claude-sdk-update.ts reports a new
  *   SDK ("claude-sdk-update:installed"); a bundle a repair no longer fits gets a warning once per process.
- * - Login: a claude.ai OAuth token with the user:sessions:claude_code scope: Pi's own Anthropic login (/login,
- *   Anthropic, Claude subscription), not Claude Code's that the claude-bridge provider runs on, as
- *   ctx.modelRegistry.getProviderAuth("anthropic") hands it out. An Anthropic API key cannot open Remote Control
- *   sessions. The token is read fresh for every request and never refreshed here: Pi renews one that ran out before it
- *   hands it over, also after hours without a prompt, when the four-hourly renewal of the worker credential asks for
- *   it. Remote Control is offered only while a Claude model is active: switching to another model ends the connection.
+ * - Login: a claude.ai OAuth token with the user:sessions:claude_code scope: Claude Code's login, the one the
+ *   claude-bridge provider runs on (Pi's own Anthropic login is not used), from claude-code-login.ts
+ *   ("claude-code-login:source" on the event bus). An Anthropic API key cannot open Remote Control sessions. The token
+ *   is read fresh for every request and never refreshed here. Claude Code renews it only with a request, so after hours
+ *   without a prompt it has run out when the four-hourly renewal of the worker credential asks for it; claude-code-
+ *   login.ts then has Claude Code renew it under its own lock. A login that reached its time limit needs /login, where
+ *   Claude Code signs in. Without that extension the token is read here, without renewal, and a login that ran out
+ *   waits for the next prompt. Remote Control is offered only while a Claude model is active: switching to another
+ *   model ends the connection.
  *   A renewal of the worker credential that keeps failing for five minutes goes into the session log with its reason,
  *   and so does the reconnect after it.
  * - What the app sees: the conversation so far, then every user prompt, assistant message (text, thinking, tool calls
@@ -116,10 +119,13 @@ import {
 import { Key, matchesKey, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { createHash, randomUUID } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 
 const API_BASE_URL = "https://api.anthropic.com";
 const APP_URL = "https://claude.ai";
@@ -269,35 +275,57 @@ function claudeDir(): string {
 	return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
 }
 
-/** What the login lookup needs of ctx.modelRegistry. */
-type AuthRegistry = Pick<ExtensionContext["modelRegistry"], "getProviderAuth">;
+/** A token that runs out within this margin counts as run out. */
+const MARGIN_MS = 60_000;
+
+const execFileAsync = promisify(execFile);
 
 /**
- * Pi's Anthropic login: the OAuth access token, or why there is none: "none" without a login, "api-key" for an
- * Anthropic API key (no claude.ai login, no plan limits), "failed" when Pi could not hand the token out (its renewal
- * failed, for one).
+ * Claude Code's stored login, the JSON with claudeAiOauth, or undefined. On macOS Claude Code keeps it in the login
+ * keychain as the generic password "Claude Code-credentials" (with CLAUDE_CONFIG_DIR set, followed by "-" and the first
+ * eight hex digits of that directory's SHA-256), and .credentials.json is only its fallback; elsewhere the file is the
+ * store. macOS 26 prints a password with non-ASCII content as hex, which is decoded here.
+ * claude-code-login.ts, claude-usage.ts carry a copy of this function: change them alike.
  */
-type AnthropicLogin = { token: string } | { reason: "none" | "api-key" | "failed" };
-
-/**
- * Pi's own Anthropic login (/login, Anthropic, Claude subscription), the one the claude-bridge provider runs on, as
- * getProviderAuth("anthropic") resolves it: Pi renews a stored OAuth token that runs out before it hands it over, so
- * the token is valid, and it is never refreshed here. The token is never printed and never written anywhere.
- * claude-usage.ts carries a copy of this function: change them alike.
- */
-async function anthropicLogin(registry: AuthRegistry | null | undefined): Promise<AnthropicLogin> {
-	if (!registry) return { reason: "none" };
-	let resolved: Awaited<ReturnType<AuthRegistry["getProviderAuth"]>>;
-	try {
-		resolved = await registry.getProviderAuth("anthropic");
-	} catch {
-		return { reason: "failed" };
+async function claudeCodeCredentials(): Promise<any> {
+	if (process.platform === "darwin") {
+		const dir = process.env.CLAUDE_CONFIG_DIR;
+		const suffix = dir ? `-${createHash("sha256").update(dir).digest("hex").slice(0, 8)}` : "";
+		try {
+			const { stdout } = await execFileAsync(
+				"/usr/bin/security",
+				["find-generic-password", "-s", `Claude Code-credentials${suffix}`, "-w"],
+				{ timeout: 5_000 },
+			);
+			const raw = stdout.trim();
+			const parsed = JSON.parse(/^(?:[0-9a-f]{2})+$/i.test(raw) ? Buffer.from(raw, "hex").toString("utf8") : raw);
+			if (parsed?.claudeAiOauth) return parsed;
+		} catch {
+			// no keychain item: the file
+		}
 	}
-	if (!resolved) return { reason: "none" };
-	if (!resolved.source?.toLowerCase().includes("oauth")) return { reason: "api-key" };
-	const authorization = Object.entries(resolved.auth.headers ?? {}).find(([name]) => name.toLowerCase() === "authorization")?.[1];
-	const token = resolved.auth.apiKey || (typeof authorization === "string" ? authorization.match(/^Bearer\s+(.+)$/i)?.[1] : undefined);
-	return token ? { token } : { reason: "failed" };
+	try {
+		return JSON.parse(await readFile(path.join(claudeDir(), ".credentials.json"), "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Claude Code's claude.ai login as it is stored, without a renewal: its access token while it is valid for at least
+ * another minute, else why there is none. The token is never printed and never written anywhere.
+ * claude-code-login.ts, claude-usage.ts carry a copy of this function: change them alike.
+ */
+async function claudeCodeLogin(): Promise<ClaudeCodeToken> {
+	try {
+		const o = (await claudeCodeCredentials())?.claudeAiOauth;
+		if (!o) return { reason: "none" };
+		const access = typeof o.accessToken === "string" ? o.accessToken : "";
+		if (access && (!o.expiresAt || o.expiresAt > Date.now() + MARGIN_MS)) return { value: access };
+		return { reason: o.loginEnded || typeof o.refreshToken !== "string" || !o.refreshToken ? "ended" : "expired" };
+	} catch {
+		return { reason: "none" };
+	}
 }
 
 /** The Pi package that brings the Claude Agent SDK, and with it the bridge module. */
@@ -308,9 +336,14 @@ const SDK_PACKAGE = "pi-claude-bridge";
  * (~/.pi/agent/npm) or the project scope (.pi/npm). The package's own copy below it comes first (it pins the SDK
  * exactly, so npm nests it when another version is hoisted), then the hoisted one beside it. Undefined when the
  * package or its SDK is in neither.
+ * claude-code-login.ts carries a copy of this function: change them alike.
  */
 function claudeSdkDir(): string | undefined {
-	for (const root of [path.join(getAgentDir(), "npm", "node_modules"), path.join(process.cwd(), ".pi", "npm", "node_modules")]) {
+	const roots = [
+		path.join(getAgentDir(), "npm", "node_modules"),
+		path.join(process.cwd(), ".pi", "npm", "node_modules"),
+	];
+	for (const root of roots) {
 		const pkg = path.join(root, SDK_PACKAGE);
 		if (!existsSync(path.join(pkg, "package.json"))) continue;
 		for (const base of [path.join(pkg, "node_modules"), root]) {
@@ -321,11 +354,17 @@ function claudeSdkDir(): string | undefined {
 	return undefined;
 }
 
-const LOGIN_HINT = "Remote Control needs Pi's claude.ai login: run /login (Anthropic, Claude subscription), then /remote-control again.";
-const API_KEY_HINT =
-	"Remote Control needs a claude.ai login, and Pi's Anthropic login is an API key: run /login (Anthropic, Claude subscription), then /remote-control again.";
-const FAILED_HINT =
-	"Pi could not renew its claude.ai login: run /login (Anthropic, Claude subscription) if it keeps failing, then /remote-control again.";
+const LOGIN_HINT =
+	"Remote Control needs Claude Code's claude.ai login: run /login, choose Claude Code, then /remote-control again.";
+const ENDED_HINT =
+	"Claude Code's claude.ai login reached its time limit: run /login, choose Claude Code, then /remote-control again.";
+const EXPIRED_HINT =
+	"Claude Code's claude.ai login ran out and could not be renewed: " +
+	"run /login, choose Claude Code if it keeps failing, then /remote-control again.";
+/** EXPIRED_HINT while claude-code-login.ts is not loaded: nothing renews the login before the next prompt. */
+const WAITING_HINT =
+	"Claude Code's claude.ai login ran out: the next prompt renews it " +
+	"(claude-code-login.ts, which renews it sooner, is not loaded); then /remote-control again.";
 
 function clock(ms: number, seconds = false): string {
 	return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", ...(seconds && { second: "2-digit" }) });
@@ -1178,9 +1217,23 @@ interface SubagentView {
 	error?: string;
 }
 
-/** Why there is no token: see AnthropicLogin. */
+// A copy of ClaudeCodeLoginSource from claude-code-login.ts, the event-bus contract between the two: change both alike.
+/** What "claude-code-login:source" carries. */
+interface ClaudeCodeLoginSource {
+	/**
+	 * Claude Code's claude.ai access token, valid for at least another minute; a run-out login is renewed by Claude
+	 * Code first. Without a token, reason says why: "none" without a claude.ai login, "ended" for one that reached its
+	 * time limit (it needs a new sign-in), "expired" for a run-out one that could not be renewed now. Never rejects.
+	 */
+	token(): Promise<ClaudeCodeToken>;
+}
+
+/** Claude Code's login as the extensions read it: its token, or why there is none (see ClaudeCodeLoginSource). */
+type ClaudeCodeToken = { value: string; renewed?: boolean } | { reason: "none" | "ended" | "expired" };
+
+/** Why there is no token: see ClaudeCodeToken. */
 interface LoginRefusal {
-	reason: "none" | "api-key" | "failed";
+	reason: "none" | "ended" | "expired";
 }
 
 /**
@@ -2651,19 +2704,30 @@ export default function (pi: ExtensionAPI) {
 
 	/** Why there is no token, for the user. */
 	const loginHint = (refusal: LoginRefusal) =>
-		refusal.reason === "api-key" ? API_KEY_HINT : refusal.reason === "failed" ? FAILED_HINT : LOGIN_HINT;
+		refusal.reason === "ended"
+			? ENDED_HINT
+			: refusal.reason === "expired"
+				? loginSource
+					? EXPIRED_HINT
+					: WAITING_HINT
+				: LOGIN_HINT;
 
 	/** What to do about a login the server rejected. */
 	const rejectedHint = () =>
-		`The claude.ai login was rejected — run /login (Anthropic, Claude subscription), then /remote-control again.`;
+		`The claude.ai login was rejected — run /login, choose Claude Code, then /remote-control again.`;
 
-	/** Pi's model registry from the latest session_start; kept past session_shutdown for a parked connection. */
-	let authRegistry: AuthRegistry | null = null;
+	/** claude-code-login.ts, once it answered; without it a run-out login is not renewed before the next prompt. */
+	let loginSource: ClaudeCodeLoginSource | null = null;
 
-	/** The access token of Pi's Anthropic login, read fresh for every request (anthropicLogin). */
+	/**
+	 * The access token of Claude Code's login, read fresh for every request: from claude-code-login.ts, which has
+	 * Claude Code renew a run-out one first, else as it is stored. A renewal goes into the session log.
+	 */
 	async function accessToken(): Promise<Token | LoginRefusal> {
-		const login = await anthropicLogin(authRegistry);
-		return "token" in login ? { value: login.token } : login;
+		const login = loginSource ? await loginSource.token() : await claudeCodeLogin();
+		if ("reason" in login) return login;
+		if (login.renewed) note("Remote Control had Claude Code renew its claude.ai login, which had run out.");
+		return { value: login.value };
 	}
 
 	/**
@@ -2690,7 +2754,7 @@ export default function (pi: ExtensionAPI) {
 			const reason = r.reason === "untrusted_device"
 				? "this device is not enrolled for your organization's Trusted Devices policy"
 				: r.reason === "session_stale_relogin"
-					? "your claude.ai login is too old for this organization — run /login again"
+					? "your claude.ai login is too old for this organization — run /login and choose Claude Code again"
 					: `the server refused the request (${r.reason}${r.status ? `, HTTP ${r.status}` : ""})`;
 			return { error: `Remote Control is not available: ${reason}.`, terminal: true };
 		}
@@ -3194,6 +3258,10 @@ export default function (pi: ExtensionAPI) {
 	// --- Lifecycle -------------------------------------------------------------------------------------------------------
 
 	const unsubscribe = [
+		pi.events.on("claude-code-login:source", (data) => {
+			const source = data as ClaudeCodeLoginSource | undefined;
+			if (typeof source?.token === "function") loginSource = source;
+		}),
 		pi.events.on(QUESTIONS_OPEN, onQuestionsOpen),
 		pi.events.on(QUESTIONS_CLOSE, onQuestionsClose),
 		pi.events.on("plan-usage:source", (data) => {
@@ -3225,12 +3293,12 @@ export default function (pi: ExtensionAPI) {
 		}),
 	];
 	pi.events.emit("plan-usage:source-request", undefined);
+	pi.events.emit("claude-code-login:source-request", undefined);
 
 	pi.registerFlag("remote-control", { description: "Connect the session to claude.ai and the Claude app at start", type: "boolean", default: false });
 
 	pi.on("session_start", (event, context) => {
 		ctx = context;
-		authRegistry = context.modelRegistry;
 		if (!context.hasUI) return;
 		if ((event.reason === "startup" || event.reason === "reload") && isClaudeModel(context.model)) {
 			const warning = bridgeCheck(claudeSdkDir());
