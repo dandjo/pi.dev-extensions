@@ -353,8 +353,8 @@ function withHeaderWindows(base: UsageSnapshot | null | undefined, windows: Head
 async function usageToken(login: ClaudeCodeLoginSource | null): Promise<{ value: string } | { error: string }> {
 	const token = login ? await login.token() : await claudeCodeLogin();
 	if ("value" in token) return { value: token.value };
-	if (token.reason === "ended") return { error: "Claude Code's login ended: /login, Claude Code" };
-	if (token.reason === "none") return { error: "no Claude Code login: /login, Claude Code" };
+	if (token.reason === "ended") return { error: "Claude Code's login ended: /login, Claude Code Bridge" };
+	if (token.reason === "none") return { error: "no Claude Code login: /login, Claude Code Bridge" };
 	if (login) return { error: "Claude Code's login could not be renewed" };
 	return { error: "Claude Code's login ran out: the next prompt renews it" };
 }

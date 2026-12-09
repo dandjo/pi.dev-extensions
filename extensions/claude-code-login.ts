@@ -6,7 +6,7 @@
  * The claude-bridge provider (pi-claude-bridge) runs every prompt in Claude Code, the program the Claude Agent SDK
  * brings, so no Claude Code of its own needs installing. Claude Code runs on its own claude.ai login
  * (~/.claude/.credentials.json, on macOS the login keychain); Pi's Anthropic login (/login, Anthropic,
- * ~/.pi/agent/auth.json) never reaches it. So this file adds "Claude Code" to /login. Choosing it runs `claude auth
+ * ~/.pi/agent/auth.json) never reaches it. So this file adds "Claude Code Bridge" to /login, which runs `claude auth
  * login` with the SDK's Claude Code (else `claude` on the PATH) in Pi's login dialog. Claude Code opens its sign-in
  * page in the browser and takes the answer on this machine's localhost, so nothing needs typing in Pi. Where the
  * browser cannot reach that (over SSH), the dialog shows Claude Code's other link, whose page shows a code to paste
@@ -31,7 +31,7 @@
  *
  * A prompt or a compaction of the claude-bridge provider that fails because Claude Code's login cannot be used
  * (Claude Code's own text: "Failed to authenticate", "Not logged in · Please run /login", …) gets a notice below the
- * error that names /login and Claude Code: Claude Code's "/login" means its own login, not Pi's Anthropic one.
+ * error that names /login and Claude Code Bridge: Claude Code's "/login" means its own login, not Pi's Anthropic one.
  *
  * Other extensions reach the token through the event bus, whatever the load order: "claude-code-login:source" carries
  * a ClaudeCodeLoginSource, at load and on every "claude-code-login:source-request", and "claude-code-login:changed"
@@ -55,7 +55,8 @@ import { promisify } from "node:util";
 
 /** The provider that carries the /login entry; it has no models. */
 const PROVIDER_ID = "claude-code-login";
-const PROVIDER_NAME = "Claude Code";
+/** The entry's name in /login: the bridge's Claude models run on the login it signs in. */
+const PROVIDER_NAME = "Claude Code Bridge";
 /** What Pi keeps in auth.json for the entry: no token, only a mark that the entry was used. */
 const PLACEHOLDER = "claude-code";
 /** The placeholder never runs out for Pi: ten years. */
@@ -78,7 +79,7 @@ const LOGIN_FAILURE = new RegExp(
 		"Not logged in|Please run /login",
 	"i",
 );
-const LOGIN_NOTICE = "If Claude Code's login keeps failing: /login, then Claude Code, signs it in again";
+const LOGIN_NOTICE = `If Claude Code's login keeps failing: /login, then ${PROVIDER_NAME}, signs it in again`;
 
 /** The callbacks Pi hands the login of an extension's provider. */
 type LoginCallbacks = Parameters<NonNullable<ProviderConfig["oauth"]>["login"]>[0];

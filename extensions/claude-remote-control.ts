@@ -354,13 +354,17 @@ function claudeSdkDir(): string | undefined {
 	return undefined;
 }
 
+/** The name of claude-code-login.ts's entry in /login. */
+const LOGIN_ENTRY = "Claude Code Bridge";
 const LOGIN_HINT =
-	"Remote Control needs Claude Code's claude.ai login: run /login, choose Claude Code, then /remote-control again.";
+	"Remote Control needs Claude Code's claude.ai login: " +
+	`run /login, choose ${LOGIN_ENTRY}, then /remote-control again.`;
 const ENDED_HINT =
-	"Claude Code's claude.ai login reached its time limit: run /login, choose Claude Code, then /remote-control again.";
+	"Claude Code's claude.ai login reached its time limit: " +
+	`run /login, choose ${LOGIN_ENTRY}, then /remote-control again.`;
 const EXPIRED_HINT =
 	"Claude Code's claude.ai login ran out and could not be renewed: " +
-	"run /login, choose Claude Code if it keeps failing, then /remote-control again.";
+	`run /login, choose ${LOGIN_ENTRY} if it keeps failing, then /remote-control again.`;
 /** EXPIRED_HINT while claude-code-login.ts is not loaded: nothing renews the login before the next prompt. */
 const WAITING_HINT =
 	"Claude Code's claude.ai login ran out: the next prompt renews it " +
@@ -2714,7 +2718,7 @@ export default function (pi: ExtensionAPI) {
 
 	/** What to do about a login the server rejected. */
 	const rejectedHint = () =>
-		`The claude.ai login was rejected — run /login, choose Claude Code, then /remote-control again.`;
+		`The claude.ai login was rejected — run /login, choose ${LOGIN_ENTRY}, then /remote-control again.`;
 
 	/** claude-code-login.ts, once it answered; without it a run-out login is not renewed before the next prompt. */
 	let loginSource: ClaudeCodeLoginSource | null = null;
@@ -2754,7 +2758,8 @@ export default function (pi: ExtensionAPI) {
 			const reason = r.reason === "untrusted_device"
 				? "this device is not enrolled for your organization's Trusted Devices policy"
 				: r.reason === "session_stale_relogin"
-					? "your claude.ai login is too old for this organization — run /login and choose Claude Code again"
+					? "your claude.ai login is too old for this organization — " +
+						`run /login and choose ${LOGIN_ENTRY} again`
 					: `the server refused the request (${r.reason}${r.status ? `, HTTP ${r.status}` : ""})`;
 			return { error: `Remote Control is not available: ${reason}.`, terminal: true };
 		}
