@@ -28,10 +28,13 @@
  *   and runs; back on the conversation, the session's own calls again. Its changed lines keep their bar until its
  *   next prompt.
  * - The mouse wheel scrolls; once the user scrolls, following pauses until the next call starts. alt+g moves the
- *   keyboard into the panel and back; there ↑↓ PgUp/PgDn Home/End scroll, Esc returns, x closes. ✕ closes too.
+ *   keyboard into the panel and back; there ↑↓ PgUp/PgDn Home/End scroll, < and > widen and narrow the panel, Esc
+ *   returns, x closes. ✕ closes too. Dragging the panel's left border sets its width in columns; until then the panel
+ *   takes 9 of 20 columns. The conversation and the panel keep 40 columns each, a narrower terminal narrows the panel.
  * - It opens on its own at the session's first edit, write, bash, or codemode call when the terminal has 144 columns,
  *   or 110 once the user opened it with /preview. Closed by the user, it stays closed, in later sessions too, until
- *   /preview opens it again; that preference is kept in ~/.pi/agent/file-preview.json. /preview opens and closes it.
+ *   /preview opens it again. That preference and the width are kept in ~/.pi/agent/file-preview.json. /preview opens
+ *   and closes it.
  * - Only in Pi's fullscreen TUI with at least 110 columns; otherwise there is no preview (/preview says why), and
  *   subagents and print mode do nothing. Files over 2 MB and binary files show a one-line note instead.
  *
@@ -76,6 +79,10 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_HIGHLIGHT_BYTES = 512 * 1024;
 const PANEL_MIN_COLUMNS = 110;
 const AUTO_OPEN_COLUMNS = 144;
+/** Columns the conversation and the panel each keep at least. */
+const SIDE_MIN_COLUMNS = 40;
+/** Columns the border moves per < or > key. */
+const RESIZE_STEP = 4;
 /** The preview redraws at most this often while a call's arguments arrive. */
 const LIVE_FRAME_MS = 80;
 const TAB = "    ";
@@ -86,6 +93,8 @@ const PREFS_FILE = path.join(getAgentDir(), "file-preview.json");
 
 interface Prefs {
 	panel?: "opened" | "closed";
+	/** The panel's width in columns, where the user left its border; without it the panel takes 9 of 20 columns. */
+	width?: number;
 }
 
 /** A file as read from disk; content null when it is missing, too large, binary, or unreadable. */
@@ -829,12 +838,33 @@ function writePrefs(prefs: Prefs): void {
 	}
 }
 
+/** The panel's width from the preferences, or undefined for the default split. */
+function widthOf(prefs: Prefs): number | undefined {
+	const w = prefs.width;
+	return typeof w === "number" && Number.isFinite(w) ? Math.max(SIDE_MIN_COLUMNS, Math.round(w)) : undefined;
+}
+
+/**
+ * Gives the panel `width` columns and the conversation the rest; a narrower terminal takes them from the panel down
+ * to its minimum. Without a width the two split the columns 11 to 9. The stack's entries are no public interface:
+ * without them the split stays as it is.
+ */
+function setWidth(row: HStack, width: number | undefined): void {
+	const entries = (row as unknown as { entries?: Array<{ basis?: number | "auto"; grow?: number }> }).entries;
+	if (!Array.isArray(entries) || entries.length !== 2) return;
+	entries[0].grow = width === undefined ? 11 : 1;
+	entries[1].basis = width ?? 0;
+	entries[1].grow = width === undefined ? 9 : 0;
+}
+
 /**
  * The panel's scroll view. It reports when the user scrolls it (wheel, scrollbar, keys), which pauses following, and
  * scrolls for the panel with jump(): the target is computed once the body is drawn and the layout knows its new height.
  */
 class PanelScroll extends ScrollView {
 	onUserScroll: () => void = () => {};
+	/** Asks for a frame that draws the body anew; the one updateLayout() is given reuses the components' output. */
+	redraw: () => void = () => {};
 	/** Whether the body shows a command's output cut in the middle; the first wheel or key then shows all of it. */
 	cut = false;
 	private jumpTarget: (() => number) | undefined;
@@ -847,8 +877,9 @@ class PanelScroll extends ScrollView {
 	override updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void {
 		const before = this.viewportHeight;
 		super.updateLayout(contentHeight, viewportHeight, requestRender);
-		// An output is cut for the panel's height: when that changes and the body was cut or does not fit, cut it anew.
-		if (this.viewportHeight !== before && (this.cut || contentHeight > this.viewportHeight)) requestRender();
+		// The body fills the panel's height with its border, where the border can be dragged, and an output is cut for
+		// that height: when it changes, draw the body anew.
+		if (this.viewportHeight !== before) this.redraw();
 		const target = this.jumpTarget;
 		if (!target) return;
 		this.jumpTarget = undefined;
@@ -1035,6 +1066,41 @@ export default function (pi: ExtensionAPI) {
 		let frameTimer: NodeJS.Timeout | null = null;
 		let bodyCache: { key: string; theme: Theme; lines: string[] } | undefined;
 		let headerWidth = 0;
+		let panelWidth = widthOf(prefs);
+		let dragging = false;
+		let dragged = false;
+
+		/** Moves the panel's left border so the panel is `columns` wide, as far as both minimums allow. */
+		function resize(columns: number, save: boolean): void {
+			const max = tui.terminal.columns - SIDE_MIN_COLUMNS;
+			if (max < SIDE_MIN_COLUMNS) return;
+			const next = Math.max(SIDE_MIN_COLUMNS, Math.min(max, Math.round(columns)));
+			if (next !== panelWidth) {
+				panelWidth = next;
+				setWidth(row, panelWidth);
+				tui.requestRender();
+			}
+			if (save && panelWidth !== prefs.width) {
+				prefs = { ...readPrefs(), width: panelWidth };
+				writePrefs(prefs);
+			}
+		}
+
+		/** A press on the panel's left border takes the mouse: dragging moves the border, letting go keeps it there. */
+		function borderMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+			if (event.type === "press" && event.button === "left" && event.x === 0) {
+				dragging = true;
+				dragged = false;
+				return { capture: true };
+			}
+			if (!dragging) return undefined;
+			if (event.type === "drag") dragged = true;
+			const release = event.type === "release";
+			// A click on the border alone keeps the split as it is.
+			if (dragged && (event.type === "drag" || release)) resize(tui.terminal.columns - event.screenX, release);
+			if (release) dragging = false;
+			return { handled: true, render: false };
+		}
 
 		function focus(on: boolean): void {
 			if (on === focused) return;
@@ -1075,7 +1141,7 @@ export default function (pi: ExtensionAPI) {
 					const v = view();
 					const lines = [headerLine(theme(), width, v, focused)];
 					if (focused) {
-						const help = "↑↓ PgUp/PgDn Home/End scroll · Esc back · x close";
+						const help = "↑↓ PgUp/PgDn Home/End scroll · < > width · Esc back · x close";
 						lines.push(`${theme().fg("border", "│")} ${theme().fg("dim", truncateToWidth(help, Math.max(1, width - 2), "…"))}`);
 					}
 					lines.push(theme().fg("border", `│${"─".repeat(Math.max(0, width - 1))}`));
@@ -1085,6 +1151,8 @@ export default function (pi: ExtensionAPI) {
 				}
 			},
 			handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+				const border = borderMouse(event);
+				if (border) return border;
 				if (event.type === "click" && event.button === "left" && event.y === 0 && event.x >= headerWidth - 3) {
 					closePanel(true);
 					return { handled: true };
@@ -1095,6 +1163,8 @@ export default function (pi: ExtensionAPI) {
 				try {
 					if (matchesKey(data, Key.escape) || matchesKey(data, Key.alt("g"))) return focus(false);
 					if (data === "x") return closePanel(true);
+					if (data === "<") return resize(headerWidth + RESIZE_STEP, true);
+					if (data === ">") return resize(headerWidth - RESIZE_STEP, true);
 					const height = scroll.viewportHeight || 10;
 					const total = bodyCache?.lines.length ?? 0;
 					const top = scroll.scrollTop;
@@ -1142,12 +1212,14 @@ export default function (pi: ExtensionAPI) {
 				const fill = Math.max(0, (scroll.viewportHeight || 0) - lines.length);
 				return fill > 0 ? [...lines, ...Array(fill).fill(border)] : lines;
 			},
+			handleMouse: borderMouse,
 			invalidate(): void {
 				bodyCache = undefined;
 			},
 		};
 
 		const scroll = new PanelScroll(body, { scrollbar: "auto", overscroll: "contain" });
+		scroll.redraw = () => tui.requestRender();
 		scroll.onUserScroll = () => {
 			paused = true;
 			if (scroll.cut) {
@@ -1160,9 +1232,17 @@ export default function (pi: ExtensionAPI) {
 			{ component: scroll, basis: 0, grow: 1, shrink: 1, minSize: 1 },
 		]);
 		const row = new HStack([
-			{ component: transcript, basis: 0, grow: 11, shrink: 1, minSize: 40 },
-			{ component: column, basis: 0, grow: 9, shrink: 1, minSize: 40, visible: (vp) => vp.width >= PANEL_MIN_COLUMNS },
+			{ component: transcript, basis: 0, grow: 1, shrink: 1, minSize: SIDE_MIN_COLUMNS },
+			{
+				component: column,
+				basis: 0,
+				grow: 1,
+				shrink: 1,
+				minSize: SIDE_MIN_COLUMNS,
+				visible: (vp) => vp.width >= PANEL_MIN_COLUMNS,
+			},
 		]);
+		setWidth(row, panelWidth);
 		const root = new VStack([
 			{ component: row, basis: 0, grow: 1, shrink: 1, minSize: 1 },
 			{ component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },

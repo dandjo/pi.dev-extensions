@@ -1865,9 +1865,13 @@ the call, and `✕`.
   file preview the entry goes unused; the format is described at the top of
   `file-preview.ts`.
 - Mouse: the wheel scrolls; then the panel stops following until the next
-  call starts. `✕` closes it.
+  call starts. Dragging the panel's left border sets its width, which later
+  sessions keep; until then the panel takes 9 of 20 columns. The
+  conversation and the panel keep 40 columns each, so a narrower terminal
+  narrows the panel. `✕` closes it.
 - Keyboard: `alt+g` moves into the panel and back (and opens it when closed).
-  There ↑↓ PgUp/PgDn Home/End scroll, Esc returns to the editor, `x` closes.
+  There ↑↓ PgUp/PgDn Home/End scroll, `<` and `>` widen and narrow the
+  panel, Esc returns to the editor, `x` closes.
 - The panel opens on its own at the session's first `edit`, `write`, `bash`,
   or `codemode` call when the terminal has 144 columns, or 110 once you have
   opened it with `/preview`. Closed, it stays closed, in later sessions too,
@@ -1881,10 +1885,10 @@ the call, and `✕`.
   as unchanged, such as a moved `}`, gets no bar.
 - The live view reads the calls' arguments from Pi's message stream
   (`message_update`) and the file as it was before the call. Whether the
-  panel is closed is stored in `~/.pi/agent/file-preview.json`. The panel
-  splits Pi's fullscreen layout with `tui.setLayoutRoot()`, which is not a
-  documented extension interface: when a Pi update changes that layout, the
-  preview does not open.
+  panel is closed, and its width, are stored in
+  `~/.pi/agent/file-preview.json`. The panel splits Pi's fullscreen layout
+  with `tui.setLayoutRoot()`, which is not a documented extension interface:
+  when a Pi update changes that layout, the preview does not open.
 
 ## claude-remote-control
 
