@@ -6,7 +6,8 @@
  *   code): a map from each instance's URL to its settings, {"instances": {"https://openproject.example.com": {"token":
  *   "$OPENPROJECT_API_TOKEN"}, …}}, the first instance being the default. Without that file the tool is not registered.
  *   With several instances the tool takes host, the instance's host (with its path, if OpenProject is served below
- *   one), and a full URL in path picks its instance by itself.
+ *   one), and a full URL in path picks its instance by itself. A user in the key (https://anna@example.com) names one
+ *   of several accounts on a host, as host anna@example.com; it is never sent.
  * - token follows Pi's apiKey convention in models.json: a literal token, "$NAME" or "${NAME}" for an environment
  *   variable, or "!command" for the output of a shell command (a password manager). "tokenEnv": "NAME" is short for
  *   "token": "$NAME", and without either the token is $OPENPROJECT_API_TOKEN. Environment variables are read at every
@@ -123,6 +124,9 @@ function requestUrl(instance: Instance, target: string, query: Record<string, un
 	if (url.origin !== instance.origin || !(within(url.pathname, instance.api) || within(url.pathname, instance.bcf))) {
 		throw new Error(`${target} is outside the APIs of ${instance.base} (${instance.api}, ${instance.bcf})`);
 	}
+	// A user in a full URL (anna@example.com, the way accounts are named) is never sent; fetch refuses such a URL.
+	url.username = "";
+	url.password = "";
 	for (const [key, value] of Object.entries(query ?? {})) {
 		if (value === undefined || value === null) continue;
 		url.searchParams.set(key, typeof value === "object" ? JSON.stringify(value) : String(value));
@@ -525,6 +529,10 @@ function parameters(instances: Instance[]) {
  * - A literal token in a config file that others can read draws a warning.
  * - An instance is named by its host plus the path it is served under (git.example.com, example.com/gitlab): the
  *   value of the tools' host parameter.
+ * - A key may carry a user name, https://anna@gitlab.com: the instance is then named anna@gitlab.com, so that a host
+ *   can have several accounts, each with its own token. Several entries for one host must each give a user, and a
+ *   host given bare picks the only account on it, else names its accounts in an error. The user name is a label
+ *   only: it is never sent, in no URL, header, or body; a password in the key is refused.
  *
  * gitlab.ts carries a copy of this block, or of a part of it: change them alike.
  */
@@ -538,8 +546,12 @@ type TokenPart = { type: "literal"; value: string } | { type: "env"; name: strin
 type TokenSource = { type: "command"; command: string } | { type: "template"; parts: TokenPart[] };
 
 interface ConfiguredInstance {
-	/** The host plus the path the application is served under, e.g. git.example.com or example.com/gitlab. */
+	/** site, with user@ before it when the key gives a user: git.example.com, anna@gitlab.com. */
 	name: string;
+	/** The host plus the path the application is served under, e.g. git.example.com or example.com/gitlab. */
+	site: string;
+	/** The user name of the key, a label that is never sent; empty without one. */
+	user: string;
 	origin: string;
 	/** Origin plus the path the application is served under, without a trailing slash. */
 	base: string;
@@ -596,6 +608,11 @@ function parseToken(value: string): TokenSource {
 }
 
 const FORMAT = '{"instances": {"https://…": {"token": "…"}, …}}';
+/** A user name in a key, as GitLab allows them: letters, digits, _, ., and -. */
+const USER_NAME = /^[A-Za-z0-9_.-]+$/;
+
+/** A key as errors show it: a password in it replaced by …. */
+const shownAddress = (address: string) => address.replace(/^([^:/?#]+:\/\/[^/?#@:]*):[^/?#]*@/, "$1:…@");
 
 /** One instance: its URL and its settings; where names it in errors (the URL, [1]), empty for a single instance. */
 function parseInstance(address: unknown, entry: Record<string, unknown>, where: string, defaultTokenEnv: string): ConfiguredInstance {
@@ -622,12 +639,21 @@ function parseInstance(address: unknown, entry: Record<string, unknown>, where: 
 	try {
 		url = new URL(address);
 	} catch {
-		throw new Error(`${prefix}${address} is not a URL`);
+		throw new Error(`${prefix}${shownAddress(address)} is not a URL`);
 	}
 	const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
 	if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) throw new Error(`${prefix}the url must use https`);
+	if (url.password) throw new Error(`${prefix}leave the password out of the URL: the token goes in token`);
+	// The URL parser leaves the user name percent-encoded: an escape (%40) fails the check rather than being decoded.
+	const user = url.username;
+	if (user && !USER_NAME.test(user)) {
+		throw new Error(`${prefix}the user name before @ may hold only letters, digits, _, ., and -`);
+	}
 	const basePath = url.pathname.replace(/\/+$/, "");
-	return { name: url.host + basePath, origin: url.origin, base: url.origin + basePath, basePath, token };
+	const site = url.host + basePath;
+	const name = user ? `${user}@${site}` : site;
+	// origin and base leave the user out: they are what requests are built from.
+	return { name, site, user, origin: url.origin, base: url.origin + basePath, basePath, token };
 }
 
 /** The instances of a parsed config file in the order they are written. */
@@ -637,10 +663,36 @@ function parseConfig(config: unknown, defaultTokenEnv: string): ConfiguredInstan
 	const entries = Object.entries(config.instances);
 	if (entries.length === 0) throw new Error("instances is empty");
 	return entries.map(([address, entry]) => {
-		if (!isObject(entry)) throw new Error(`${address}: expected the settings of the instance, {"token": "…"}`);
-		if (entry.url !== undefined) throw new Error(`${address}: the URL is the key; leave url out`);
-		return parseInstance(address, entry, address, defaultTokenEnv);
+		const where = shownAddress(address);
+		if (!isObject(entry)) throw new Error(`${where}: expected the settings of the instance, {"token": "…"}`);
+		if (entry.url !== undefined) throw new Error(`${where}: the URL is the key; leave url out`);
+		return parseInstance(address, entry, where, defaultTokenEnv);
 	});
+}
+
+/** The instances on the host (and path) of instance, itself among them: its accounts. */
+function accountsOf<T extends ConfiguredInstance>(instances: T[], instance: ConfiguredInstance): T[] {
+	return instances.filter((candidate) => candidate.site.toLowerCase() === instance.site.toLowerCase());
+}
+
+/** The error for a call that names no account on a host with several. */
+function accountsError(accounts: ConfiguredInstance[]): Error {
+	const names = accounts.map((account) => account.name).join(", ");
+	return new Error(`${accounts[0].site} has several accounts (${names}): give host as one of them`);
+}
+
+/** A sentence on each host with several accounts, for the tools' texts; empty without such a host. */
+function accountsNote(instances: ConfiguredInstance[]): string {
+	const seen = new Set<string>();
+	const notes: string[] = [];
+	for (const instance of instances) {
+		const accounts = accountsOf(instances, instance);
+		if (accounts.length < 2 || seen.has(instance.site.toLowerCase())) continue;
+		seen.add(instance.site.toLowerCase());
+		const names = accounts.map((account) => account.name).join(", ");
+		notes.push(`${instance.site} has several accounts, each with its own token (${names}): host names one.`);
+	}
+	return notes.join(" ");
 }
 
 /**
@@ -660,10 +712,15 @@ function loadInstances<Paths extends object>(
 	}
 	try {
 		const instances = parseConfig(JSON.parse(text) as unknown, defaultTokenEnv);
-		const names = new Set<string>();
 		for (const instance of instances) {
-			if (names.has(instance.name)) throw new Error(`${instance.name} is configured twice`);
-			names.add(instance.name);
+			const accounts = accountsOf(instances, instance);
+			if (accounts.length < 2) continue;
+			if (accounts.some((account) => !account.user)) {
+				const example = `${new URL(instance.origin).protocol}//<user>@${instance.site}`;
+				throw new Error(`${instance.site} has several accounts: give each its user name, ${example}`);
+			}
+			const first = accounts.find((account) => account.user.toLowerCase() === instance.user.toLowerCase());
+			if (first !== instance) throw new Error(`${instance.name} is configured twice`);
 		}
 		const literal = instances.filter(
 			(instance) => instance.token.type === "template" && instance.token.parts.some((part) => part.type === "literal"),
@@ -679,17 +736,29 @@ function loadInstances<Paths extends object>(
 	}
 }
 
-/** The schema of the host parameter: one of the instances' names; product names the application (GitLab). */
+/**
+ * The schema of the host parameter: one of the instances' names, or the bare host of the only account on a host;
+ * product names the application (GitLab).
+ */
 function hostParameter(instances: ConfiguredInstance[], product: string) {
-	return StringEnum(
-		instances.map((instance) => instance.name),
-		{ description: `The ${product} instance; default ${instances[0].name}. A full URL in path picks its instance by itself` },
-	);
+	const values = instances.map((instance) => instance.name);
+	for (const instance of instances) {
+		if (instance.user && accountsOf(instances, instance).length === 1) values.push(instance.site);
+	}
+	const several = accountsOf(instances, instances[0]).length > 1;
+	const accounts = instances.some((instance) => accountsOf(instances, instance).length > 1)
+		? ", as user@host for one of several accounts on a host"
+		: "";
+	const first = instances[0];
+	const fallback = several ? `no default, as ${first.site} has several accounts` : `default ${first.name}`;
+	return StringEnum(values, {
+		description: `The ${product} instance${accounts}; ${fallback}. A full URL in path picks its instance by itself`,
+	});
 }
 
 /**
  * The instance of a call: the one host names, else the one a full URL in path belongs to (owns says which), else the
- * default.
+ * default. A host given bare, a URL, and the default name a host: one with several accounts fails with their names.
  */
 function pickInstance<T extends ConfiguredInstance>(
 	instances: T[],
@@ -699,20 +768,27 @@ function pickInstance<T extends ConfiguredInstance>(
 	file: string,
 ): T {
 	const names = instances.map((instance) => instance.name).join(", ");
+	const only = (found: T): T => {
+		const accounts = accountsOf(instances, found);
+		if (accounts.length > 1) throw accountsError(accounts);
+		return found;
+	};
 	if (host?.trim()) {
 		const wanted = host.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
 		const found = instances.find((instance) => instance.name.toLowerCase() === wanted);
-		if (!found) throw new Error(`host ${host} is not configured in ${file} (configured: ${names})`);
-		return found;
+		if (found) return found;
+		const bare = !wanted.includes("@") && instances.find((instance) => instance.site.toLowerCase() === wanted);
+		if (!bare) throw new Error(`host ${host} is not configured in ${file} (configured: ${names})`);
+		return only(bare);
 	}
 	const trimmed = target.trim();
 	if (instances.length > 1 && /^https?:\/\//i.test(trimmed)) {
 		const url = new URL(trimmed);
 		const found = instances.find((instance) => url.origin === instance.origin && owns(instance, url));
 		if (!found) throw new Error(`${target} is outside the API of every configured instance (${names})`);
-		return found;
+		return only(found);
 	}
-	return instances[0];
+	return only(instances[0]);
 }
 
 /** The tokens token commands printed, by command, kept for the session until an instance rejects one. */
@@ -828,6 +904,18 @@ export default function (pi: ExtensionAPI) {
 	const several = instances.length > 1;
 	const names = instances.map((instance) => instance.name);
 	const others = names.slice(1).join(", ");
+	const bases = [...new Set(instances.map((instance) => instance.base))].join(" or ");
+	/** The hosts with several accounts, in a sentence; empty without one. */
+	const accounts = accountsNote(instances);
+	/** The first instance's host has several accounts: a call without host and without a URL in path fails. */
+	const noDefault = accountsOf(instances, instances[0]).length > 1;
+	const fallback = noDefault ? `no default, as ${instances[0].site} has several accounts` : `default ${names[0]}`;
+	/** The guideline on host: where a call goes without it. */
+	const hostRule = noDefault
+		? `openproject: set host for every call, to one of ${names.join(", ")}, also when following an href from ` +
+			"its responses; without it, a call fails unless path is a full URL of a host with one account."
+		: `openproject: set host for every call to ${others}, also when following an href from its responses; ` +
+			`without it, a call goes to ${names[0]}.`;
 
 	pi.on("session_shutdown", () => removeTempDirs());
 
@@ -836,9 +924,10 @@ export default function (pi: ExtensionAPI) {
 		label: "OpenProject",
 		description:
 			(several
-				? `Call the OpenProject API v3 of ${instances.map((instance) => instance.base).join(" or ")} (and its BCF API ` +
-					"2.1 under /api/bcf/2.1) as the owner of that instance's API token. host picks the instance (default " +
-					`${names[0]}), and a full URL in path picks its own; ids and hrefs belong to one instance. `
+				? `Call the OpenProject API v3 of ${bases} (and its BCF API ` +
+					"2.1 under /api/bcf/2.1) as the owner of that instance's API token. host picks the instance (" +
+					`${fallback}), and a full URL in path picks its own; ids and hrefs belong to one instance. ` +
+					(accounts ? `${accounts} ` : "")
 				: `Call the OpenProject API v3 of ${instances[0].base} (and its BCF API 2.1 under /api/bcf/2.1) as the owner ` +
 					"of the API token. ") +
 			"GET reads, POST creates, PATCH updates (PUT in the BCF API), DELETE removes. Common paths: " +
@@ -875,7 +964,8 @@ export default function (pi: ExtensionAPI) {
 			"Use openproject for OpenProject work packages, projects, meetings, attachments, comments, and time entries instead of curl; it adds the API token itself.",
 			...(several
 				? [
-						`openproject: set host for every call to ${others}, also when following an href from its responses; without it, a call goes to ${names[0]}. Ids and hrefs of one instance mean nothing on another.`,
+						`${hostRule} Ids and hrefs of one instance mean nothing on another.` +
+							(accounts ? ` ${accounts}` : ""),
 					]
 				: []),
 			"openproject: a PATCH needs the resource's current lockVersion from a GET just before. When fields or allowed values are unclear, POST the payload to the form endpoint first (/work_packages/form, /work_packages/{id}/form) and read its validationErrors.",

@@ -675,7 +675,9 @@ of the API v3.
 - With several instances the tool takes `host`, the host of the instance;
   without it, a call goes to the first. A full URL in `path` picks its
   instance by itself. The hrefs in responses are paths, so following one on
-  another instance needs `host` again.
+  another instance needs `host` again. Several accounts on one host take a
+  user name in the key, `https://anna@openproject.example.com`, as
+  [gitlab](#gitlab) describes it.
 - Each token goes only to its instance. Paths and links outside the instance's
   `/api/v3` and `/api/bcf/2.1` are refused, a redirect to another host
   (attachment storage, another instance) is followed without the token, and
@@ -788,6 +790,31 @@ written with your permissions.
   a call goes to the first. A full URL in `path` picks its instance by itself.
   On every instance but the first, the href of the next page is a full URL, so
   that it leads back there.
+- Several accounts on one host, each with its own token, take a user name in
+  the key: `https://anna@gitlab.com` and `https://ben@gitlab.com` are the
+  instances `anna@gitlab.com` and `ben@gitlab.com`, the values of `host`. The
+  user name is a label only and is never sent; a password in the key is
+  refused. When a host has several entries, each must give a user, and each
+  user only once; one entry with a user is fine on its own and also answers
+  to the bare host.
+
+  ```json
+  {
+    "instances": {
+      "https://git.example.com": { "token": "$GITLAB_TOKEN" },
+      "https://anna@gitlab.com": { "token": "$GITLAB_TOKEN_ANNA" },
+      "https://ben@gitlab.com": { "token": "$GITLAB_TOKEN_BEN" }
+    }
+  }
+  ```
+
+  A call to such a host must name the account in `host`. A bare
+  `gitlab.com`, a full URL in `path` without `host`, and a call without
+  `host` while the first instance has several accounts fail with
+  `gitlab.com has several accounts (anna@gitlab.com, ben@gitlab.com): give
+  host as one of them`. `gitlab_pipeline` and `gitlab_work` never pick an
+  account from the `origin` remote, not even from a user name in it; with
+  `host` set, they take the remote's project.
 - Each token goes only to its instance: in the `PRIVATE-TOKEN` header, and to
   `/api/graphql` as `Authorization: Bearer`, as GitLab documents it for
   GraphQL (git.drupalcode.org ignores `PRIVATE-TOKEN` there and answers as an
