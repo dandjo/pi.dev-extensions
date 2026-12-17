@@ -1307,30 +1307,29 @@ bar shows which sessions are busy. The spinners of all tabs turn in step.
 - A window renamed by hand keeps its name, with `π` or the spinner before it.
   A window without Pi shows its number and command.
 - tmux takes a title as the pane title at once, but names the window after it
-  at most every 500 ms, so the tab has to show the pane title itself. Set up
-  tmux 3.2 or later like this, in `~/.tmux.conf` or
-  `~/.config/tmux/tmux.conf`, then `tmux source-file` it and `/reload`
-  running sessions:
+  at most every 500 ms, so the tab takes the spinner's frame from the pane
+  title and the name from the window. Set up tmux 3.2 or later like this, in
+  `~/.tmux.conf` or `~/.config/tmux/tmux.conf`, then `tmux source-file` it and
+  `/reload` running sessions:
 
   ```conf
   # The window name: the session name from Pi's title without the spinner,
   # else the command.
   set -g automatic-rename on
   set -g automatic-rename-format '#{?#{m:π - *,#{pane_title}},#{s/^␟. //:#{s/^π - (.*) - .*$/\1/:pane_title}},#{pane_current_command}}'
-  # The tab: its number, then π for a window with Pi, which the spinner takes
-  # the place of while a pane's Pi works, then the session name from a pane's
-  # title; the active pane's while it works, else the first other pane's that
-  # works (␞ separates their names, the first stays), else the active pane's.
-  # A window renamed by hand keeps its name (#W).
-  %hidden PI_NAME='#{s/^π - (.*) - .*$/\1/:pane_title}'
+  # The tab: its number, then π for a window with Pi, which the spinner's frame,
+  # cut from its place in the title, takes the place of while a pane's Pi works,
+  # then the window name (#W). In a window with several panes, while the active
+  # pane's Pi rests and another's works, that pane's frame and name (␞ separates
+  # the names of the working panes, the first stays), from options of their own.
   %hidden PI_BUSY='#{m:π - ␟*,#{pane_title}}'
+  %hidden PI_OTHER_BUSY='#{?#{e|>:#{window_panes},1},#{P:#{?#{m:π - ␟*,#{pane_title}},1,}},}'
   %hidden PI_OTHERS='#{s/␞.*$//:#{P:#{?#{m:π - ␟*,#{pane_title}},#{s/^π - (.*) - .*$/\1/:pane_title}␞,}}}'
-  %hidden PI_LIVE="#{?$PI_BUSY,$PI_NAME,$PI_OTHERS}"
   # The spinner, undimmed (#[nodim fg=blue] gives it a colour); π and the
   # frames are one column each, so the tab keeps its width.
-  %hidden PI_SPIN="#{s/^␟(.).*$/#[nodim]\\1#[default]/:$PI_LIVE}"
-  %hidden PI_MARK="#{?$PI_LIVE,$PI_SPIN ,#{?#{m:π - *,#{pane_title}},π ,}}"
-  %hidden PI_TAB="#I $PI_MARK#{?$PI_LIVE,#{?#{automatic-rename},#{s/^␟. //:$PI_LIVE},#W},#{?#{&&:#{automatic-rename},#{m:π - *,#{pane_title}}},$PI_NAME,#W}}"
+  set -g @pi_other_spin "#{s/^␟(.).*$/#[nodim]\\1#[default]/:$PI_OTHERS}"
+  set -g @pi_other_name "#{?#{automatic-rename},#{s/^␟. //:$PI_OTHERS},#W}"
+  %hidden PI_TAB="#I #{?$PI_BUSY,#[nodim]#{=-1:#{=6:pane_title}}#[default] #W,#{?$PI_OTHER_BUSY,#{E:@pi_other_spin} #{E:@pi_other_name},#{?#{m:π - *,#{pane_title}},π ,}#W}}"
   set -g window-status-format " $PI_TAB"
   set -g window-status-current-format " $PI_TAB"
   ```
@@ -1341,7 +1340,7 @@ bar shows which sessions are busy. The spinners of all tabs turn in step.
   rings. The next Pi in a pane removes a mark a crashed Pi left:
 
   ```conf
-  %hidden PI_ASK="#{P:#{?@pi_ask,1,}}"
+  %hidden PI_ASK="#{?#{e|>:#{window_panes},1},#{P:#{?@pi_ask,1,}},#{@pi_ask}}"
   set -g window-status-style "#{?$PI_ASK,nodim#,bold#,blink,dim}"
   set -g window-status-current-style "reverse#{?$PI_ASK,#,blink,}"
   ```
@@ -1353,7 +1352,13 @@ bar shows which sessions are busy. The spinners of all tabs turn in step.
   tmux, in subagents, and in print and RPC mode it does nothing.
 - Pi only writes its title, twelve and a half times a second while it works,
   and tmux redraws its status line for each frame; no tmux command runs per
-  frame. Ways through tmux commands were set aside: one process per frame
+  frame. tmux expands the tab formats anew for every redraw, so the formats
+  above keep that cheap: they test the title with globs, since tmux compiles
+  a regular expression anew each time, choose with `#{?}`, which expands only
+  the branch it takes (`#{&&}` and `#{||}` expand both), and loop over panes
+  only in a window with several; that window's branches are options of their
+  own, since tmux reads through every branch it does not take. Ways through
+  tmux commands were set aside: one process per frame
   costs more, and a control-mode client counts as focused, so with
   `focus-events` on the visible pane would get focus events that are not
   real.
