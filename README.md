@@ -73,11 +73,11 @@ active.
 | `claude-sdk-update.ts`      | Installs a newer Claude Agent SDK, and with it Claude Code, as soon as there is one       | `pi-claude-bridge`, npm                                          |
 
 Every extension is a single file that works on its own. Code that several of
-them need — the [small model](#small-model) choice, the overlay frame,
-Claude Code's tool names, the instances and tokens of `gitlab.json` and
-`openproject.json`, the reading of Claude Code's login — is copied into each
-of them, with a note that names the other copies. What one extension does for
-others while Pi runs goes through Pi's event bus instead:
+them need — the [small model](#small-model) choice, the overlay frame and its
+closing by a click outside, Claude Code's tool names, the instances and tokens
+of `gitlab.json` and `openproject.json`, the reading of Claude Code's login — is
+copied into each of them, with a note that names the other copies. What one
+extension does for others while Pi runs goes through Pi's event bus instead:
 [claude-usage](#claude-usage) hands the plan limits to
 `claude-remote-control.ts`, which goes without them when that file is missing,
 and [claude-code-login](#claude-code-login) hands both a login it renewed.
@@ -1761,16 +1761,16 @@ Claude Code, the prompt writes to the agent shown, and Esc interrupts it.
   goes on, and the report arrives as a message when the agent finishes. While
   one runs, the footer adds `ctrl+b to run in background`; without a
   foreground agent, Ctrl+B stays the editor's cursor left.
-- Background waits ([wait](#wait), [`gitlab_pipeline`](#gitlab_pipeline))
-  are listed below the agents as agents are: the tool where an agent has its
-  type, then what they wait for and what the last check found, and at the end
-  their id, the time since they started (for a repeating wait, its interval),
-  and their checks; `x` cancels one. Enter opens a box above the prompt, as
-  the task manager shows a scheduled task: what the wait waits for and until
-  when (a repeating wait: what it repeats and when it alerts), since when,
-  when it gives up, its checks, its command, and the end of the last check's
-  output, kept current while it runs. `x` cancels it there too,
-  Esc closes the box.
+- Background waits ([wait](#wait), [`gitlab_pipeline`](#gitlab_pipeline)) are
+  listed below the agents as agents are: the tool where an agent has its type,
+  then what they wait for and what the last check found, and at the end their
+  id, the time since they started (for a repeating wait, its interval), and
+  their checks; `x` cancels one. Enter opens a box above the prompt, as the task
+  manager shows a scheduled task: what the wait waits for and until when (a
+  repeating wait: what it repeats and when it alerts), since when, when it gives
+  up, its checks, its command, and the end of the last check's output, kept
+  current while it runs. `x` cancels it there too, Esc or a click outside it
+  closes the box.
 - Scheduled tasks ([scheduled-tasks](#scheduled-tasks)) are listed below them,
   the same way: `scheduled`, their prompt, and at the end their id,
   schedule, and next run. Enter opens the task in the task manager, `x`
@@ -1786,15 +1786,15 @@ Claude Code, the prompt writes to the agent shown, and Esc interrupts it.
   fullscreen TUI; in a Pi version without that hook the marker simply stays
   where the pointer left it.
 - The transcript comes from the agent's session file in
-  `~/.pi/agent/subagents/<session id>/`. The swap exchanges the children of
-  Pi's document container (the first component of its TUI, in fullscreen the
-  content of the transcript's scroll view) and puts them back on return and
-  when the session ends; Pi keeps writing to its own containers meanwhile.
-  This is not a documented extension interface: when a Pi update changes that
-  tree, the transcript opens in an overlay instead (↑↓ PgUp PgDn scroll, `x`
-  stops the agent, Esc returns). The panel's keys come from a subclass
-  of Pi's own editor set with `setEditorComponent`; an extension that replaces
-  the editor as well wins over it, and the panel then has no keys.
+  `~/.pi/agent/subagents/<session id>/`. The swap exchanges the children of Pi's
+  document container (the first component of its TUI, in fullscreen the content
+  of the transcript's scroll view) and puts them back on return and when the
+  session ends; Pi keeps writing to its own containers meanwhile. This is not a
+  documented extension interface: when a Pi update changes that tree, the
+  transcript opens in an overlay instead (↑↓ PgUp PgDn scroll, `x` stops the
+  agent, Esc or a click outside it returns). The panel's keys come from a
+  subclass of Pi's own editor set with `setEditorComponent`; an extension that
+  replaces the editor as well wins over it, and the panel then has no keys.
 
 ## btw
 
@@ -1806,12 +1806,12 @@ without adding anything to it, like Claude Code's
 - No tools: the answer comes only from the conversation (sent as text, tool
   results cut at 20,000 characters, the newest 600,000 characters in all) and
   the earlier side questions.
-- The answer streams into a box above the prompt; the conversation stays
-  visible above it and keeps running. Space, Enter, or Esc closes it, Up/Down
-  scroll, `[` and `]` step through earlier answers, `c` copies the answer, `x`
-  clears the earlier ones. `/btw` alone reopens it. The thread lives until Pi
-  exits. On `claude-bridge` the answer arrives whole: the provider runs a
-  request with its own system prompt as a one-off Claude Code query.
+- The answer streams into a box above the prompt; the conversation stays visible
+  above it and keeps running. Space, Enter, Esc, or a click outside it closes
+  it, Up/Down scroll, `[` and `]` step through earlier answers, `c` copies the
+  answer, `x` clears the earlier ones. `/btw` alone reopens it. The thread lives
+  until Pi exits. On `claude-bridge` the answer arrives whole: the provider runs
+  a request with its own system prompt as a one-off Claude Code query.
 - Every question sends the conversation to the session's provider again,
   without reusing its prompt cache, so it costs input tokens in proportion to
   the session's length. Its usage goes into the session as an entry of kind
@@ -1832,12 +1832,12 @@ Code's `CronCreate`, `CronList`, and `CronDelete`).
   model schedule a task with `cron_create` — a standard 5-field cron expression
   in local time, recurring or once. `/cron add|once <m h dom mon dow>
   <prompt>` and `/cron delete <id>|all` manage them by hand.
-- `/cron` alone opens the task manager, a box above the prompt as `/btw`
-  shows it (at most half the terminal high): the tasks by next run with their
-  schedule in words (`daily at 11:00`, `every 15 min`, `once`) and prompt.
-  ↑↓, the wheel, or the pointer select; Enter or a click shows a task with
-  its cron expression, next run, creation and expiry, and the whole prompt;
-  `x` or Delete deletes it; Esc goes back and closes. A click on
+- `/cron` alone opens the task manager, a box above the prompt as `/btw` shows
+  it (at most half the terminal high): the tasks by next run with their schedule
+  in words (`daily at 11:00`, `every 15 min`, `once`) and prompt. ↑↓, the wheel,
+  or the pointer select; Enter or a click shows a task with its cron expression,
+  next run, creation and expiry, and the whole prompt; `x` or Delete deletes it;
+  Esc goes back and closes, a click outside it closes it. A click on
   `↻ … scheduled` in the footer opens it as well, and the
   [agent panel](#background-agents) below the prompt lists the tasks too.
   Outside the interactive terminal, and from the Claude app
@@ -1929,12 +1929,12 @@ Code's [Remote Control](https://code.claude.com/docs/en/remote-control) does:
 the Claude app (iOS, Android) and claude.ai/code show the conversation live,
 and you can work on from there while Pi keeps running on your machine.
 
-- `/rc [name]` connects. The first time, a dialog asks to enable Remote
-  Control; the answer is kept in `~/.pi/agent/remote-control.json`. The
-  session link and a QR code appear, the footer reads `⇄ /rc active`, and the
-  link is noted in the transcript. `/rc` again opens the status panel with the
-  link and the QR code; its last line names the keys: `d` disconnects, the
-  local session goes on, and `Esc` keeps the connection.
+- `/rc [name]` connects. The first time, a dialog asks to enable Remote Control;
+  the answer is kept in `~/.pi/agent/remote-control.json`. The session link and
+  a QR code appear, the footer reads `⇄ /rc active`, and the link is noted in
+  the transcript. `/rc` again opens the status panel with the link and the QR
+  code; its last line names the keys: `d` disconnects, the local session goes
+  on, and `Esc` or a click outside the panel keeps the connection.
   `pi --remote-control` connects at start, as does
   `"remoteControlAtStartup": true` in `~/.claude/settings.json` once Remote
   Control was enabled here.

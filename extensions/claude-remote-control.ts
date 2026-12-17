@@ -1369,6 +1369,117 @@ function toClaudeResponse(
 }
 
 /**
+ * A click outside a box closes it, as Esc does. A press of any mouse button outside the newest open box that asked for
+ * it closes that box and goes no further, nor do its drags and its release: it neither selects text nor opens a link
+ * under the pointer. Pi hands a press only to the component under the pointer, so the TUI's handleMouseEvent is
+ * wrapped, once per TUI, and asks the boxes before Pi dispatches a press. An overlay's place comes from its handle
+ * (onHandle of ui.custom), the place of a box above the prompt from the TUI's last layout, which is not public: where
+ * neither is known, as in the regular TUI or another Pi version, a click closes nothing. background-agents.ts, btw.ts,
+ * claude-remote-control.ts, memory.ts, scheduled-tasks.ts, and subagents.ts carry a copy of this block: change them
+ * alike, and keep the key and the shape.
+ */
+const OUTSIDE_CLICKS = Symbol.for("pi.tui.outside-clicks.v1");
+/** A rectangle of the screen in cells, counted from 0 at its top left corner. */
+type ScreenPlace = { x: number; y: number; width: number; height: number };
+/** An open box: where it was drawn last (undefined while that is unknown or the box is hidden), and how it closes. */
+type ClosingBox = { place(): ScreenPlace | undefined; close(): void };
+/** The part of an overlay's handle that tells its place. */
+type OverlayPlace = { getBounds(): { row: number; col: number; width: number; height: number } | undefined };
+/** A mouse report as Pi's fullscreen TUI parses it: SGR button bits, cells from 0, and whether it is a release. */
+type RawMouse = { button: number; x: number; y: number; release?: boolean };
+
+/**
+ * Lets a press outside `component` call `close` until Pi disposes the component, which it does when the box closes;
+ * returns the component. `overlay` gives an overlay's handle; without it the component is a box above the prompt.
+ */
+function closeOnOutsideClick<C extends object>(
+	tui: object,
+	component: C,
+	close: () => void,
+	overlay?: () => OverlayPlace | undefined,
+): C {
+	const host = tui as { [OUTSIDE_CLICKS]?: ClosingBox[]; handleMouseEvent?: unknown };
+	let boxes = host[OUTSIDE_CLICKS];
+	if (!boxes) {
+		if (typeof host.handleMouseEvent !== "function") return component;
+		const original = host.handleMouseEvent as (raw: RawMouse) => unknown;
+		const list: ClosingBox[] = [];
+		boxes = list;
+		host[OUTSIDE_CLICKS] = list;
+		/** From a press that closed a box until its release. */
+		let swallowing = false;
+		host.handleMouseEvent = function (this: unknown, raw: RawMouse) {
+			const motion = (raw.button & 32) !== 0;
+			if (!raw.release && !motion && (raw.button & 64) === 0) {
+				swallowing = false;
+				for (let index = list.length - 1; index >= 0; index--) {
+					const box = list[index];
+					let place: ScreenPlace | undefined;
+					try {
+						place = box.place();
+					} catch {
+						place = undefined;
+					}
+					if (!place) continue;
+					const { x, y } = raw;
+					if (x >= place.x && x < place.x + place.width && y >= place.y && y < place.y + place.height) break;
+					swallowing = true;
+					try {
+						box.close();
+					} catch {
+						// a box's failure must not cost the TUI its mouse
+					}
+					return undefined;
+				}
+			} else if (swallowing && (raw.release || (raw.button & 3) !== 3)) {
+				// The drags and the release of the press that closed a box; a move without a button goes on.
+				if (raw.release) swallowing = false;
+				return undefined;
+			}
+			return original.call(this, raw);
+		};
+	}
+	const own = boxes;
+	const box: ClosingBox = { place: () => placeOf(tui, component, overlay), close };
+	own.push(box);
+	const target = component as { dispose?: () => void };
+	const dispose = target.dispose;
+	target.dispose = function (this: unknown) {
+		const index = own.indexOf(box);
+		if (index >= 0) own.splice(index, 1);
+		dispose?.call(this);
+	};
+	return component;
+}
+
+/**
+ * Where `component` was drawn last: an overlay's bounds from its handle, else the place of the innermost box of the
+ * TUI's last layout that holds it, which for a box above the prompt is the editor's.
+ */
+function placeOf(tui: object, component: object, overlay?: () => OverlayPlace | undefined): ScreenPlace | undefined {
+	if (overlay) {
+		const bounds = overlay()?.getBounds();
+		return bounds && { x: bounds.col, y: bounds.row, width: bounds.width, height: bounds.height };
+	}
+	type LayoutBox = { component?: unknown; clip?: ScreenPlace; children?: LayoutBox[] };
+	const holds = (parent: unknown, depth: number): boolean => {
+		if (parent === component) return true;
+		const children = depth < 16 ? (parent as { children?: unknown } | undefined)?.children : undefined;
+		if (!Array.isArray(children)) return false;
+		return children.some((child) => typeof child?.render === "function" && holds(child, depth + 1));
+	};
+	const visit = (box: LayoutBox): ScreenPlace | undefined => {
+		for (const child of box.children ?? []) {
+			const found = visit(child);
+			if (found) return found;
+		}
+		return holds(box.component, 0) ? box.clip : undefined;
+	};
+	const root = (tui as { currentLayout?: { root?: LayoutBox } }).currentLayout?.root;
+	return root ? visit(root) : undefined;
+}
+
+/**
  * Framed, scrollable boxes for the extensions that show more than a notification can hold: overlays for /agents,
  * /cron, and /memory, and the frame and scrolling of the box /btw shows above the prompt.
  *
@@ -3221,9 +3332,11 @@ export default function (pi: ExtensionAPI) {
 			if (answer === "Disconnect") await disconnect();
 			return;
 		}
+		// Esc and a click outside the panel keep the connection.
+		let handle: OverlayPlace | undefined;
 		const action = await command.ui.custom<"disconnect" | "keep">((tui, theme, _keybindings, done) => {
 			const qr = renderQr(encodeQr(c.url, "M"), 2);
-			return {
+			return closeOnOutsideClick(tui, {
 				render(width: number): string[] {
 					const body = [
 						theme.fg("muted", "Scan with the Claude app, or open the link on any device:"),
@@ -3244,8 +3357,14 @@ export default function (pi: ExtensionAPI) {
 					else tui.requestRender();
 				},
 				invalidate(): void {},
-			};
-		}, { overlay: true, overlayOptions: { anchor: "center", width: 72, maxHeight: "95%", margin: 1 } });
+			}, () => done("keep"), () => handle);
+		}, {
+			overlay: true,
+			overlayOptions: { anchor: "center", width: 72, maxHeight: "95%", margin: 1 },
+			onHandle: (shown) => {
+				handle = shown;
+			},
+		});
 		if (action === "disconnect") await disconnect();
 	}
 

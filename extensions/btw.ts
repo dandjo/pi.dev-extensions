@@ -8,9 +8,9 @@
  *   newest 600,000 characters in all) and the earlier side questions, the newest 20 of which are replayed.
  * - The answer streams into a box above the prompt (through claude-bridge, which runs the side question as a query of
  *   its own, it arrives whole), which takes the keyboard until it closes; the conversation stays visible and keeps
- *   running. Space, Enter, or Esc closes it; Up/Down/PgUp/PgDn scroll; Shift+Left/Right, [ and ], or Tab/Shift+Tab
- *   step through earlier answers; c copies the answer as Markdown; x clears the earlier exchanges. /btw without a
- *   question reopens the overlay. The thread lives in memory until Pi exits.
+ *   running. Space, Enter, Esc, or a click outside it closes it; Up/Down/PgUp/PgDn scroll; Shift+Left/Right, [ and ],
+ *   or Tab/Shift+Tab step through earlier answers; c copies the answer as Markdown; x clears the earlier exchanges.
+ *   /btw without a question reopens the overlay. The thread lives in memory until Pi exits.
  * - Side questions from the Claude app (claude-remote-control.ts) come as "btw:ask" on the event bus, with the app's
  *   own earlier side questions; they are answered the same way, and neither they nor their answers join the thread
  *   of the terminal.
@@ -50,6 +50,117 @@ interface Exchange {
 	answer: string;
 	error?: string;
 	pending: boolean;
+}
+
+/**
+ * A click outside a box closes it, as Esc does. A press of any mouse button outside the newest open box that asked for
+ * it closes that box and goes no further, nor do its drags and its release: it neither selects text nor opens a link
+ * under the pointer. Pi hands a press only to the component under the pointer, so the TUI's handleMouseEvent is
+ * wrapped, once per TUI, and asks the boxes before Pi dispatches a press. An overlay's place comes from its handle
+ * (onHandle of ui.custom), the place of a box above the prompt from the TUI's last layout, which is not public: where
+ * neither is known, as in the regular TUI or another Pi version, a click closes nothing. background-agents.ts, btw.ts,
+ * claude-remote-control.ts, memory.ts, scheduled-tasks.ts, and subagents.ts carry a copy of this block: change them
+ * alike, and keep the key and the shape.
+ */
+const OUTSIDE_CLICKS = Symbol.for("pi.tui.outside-clicks.v1");
+/** A rectangle of the screen in cells, counted from 0 at its top left corner. */
+type ScreenPlace = { x: number; y: number; width: number; height: number };
+/** An open box: where it was drawn last (undefined while that is unknown or the box is hidden), and how it closes. */
+type ClosingBox = { place(): ScreenPlace | undefined; close(): void };
+/** The part of an overlay's handle that tells its place. */
+type OverlayPlace = { getBounds(): { row: number; col: number; width: number; height: number } | undefined };
+/** A mouse report as Pi's fullscreen TUI parses it: SGR button bits, cells from 0, and whether it is a release. */
+type RawMouse = { button: number; x: number; y: number; release?: boolean };
+
+/**
+ * Lets a press outside `component` call `close` until Pi disposes the component, which it does when the box closes;
+ * returns the component. `overlay` gives an overlay's handle; without it the component is a box above the prompt.
+ */
+function closeOnOutsideClick<C extends object>(
+	tui: object,
+	component: C,
+	close: () => void,
+	overlay?: () => OverlayPlace | undefined,
+): C {
+	const host = tui as { [OUTSIDE_CLICKS]?: ClosingBox[]; handleMouseEvent?: unknown };
+	let boxes = host[OUTSIDE_CLICKS];
+	if (!boxes) {
+		if (typeof host.handleMouseEvent !== "function") return component;
+		const original = host.handleMouseEvent as (raw: RawMouse) => unknown;
+		const list: ClosingBox[] = [];
+		boxes = list;
+		host[OUTSIDE_CLICKS] = list;
+		/** From a press that closed a box until its release. */
+		let swallowing = false;
+		host.handleMouseEvent = function (this: unknown, raw: RawMouse) {
+			const motion = (raw.button & 32) !== 0;
+			if (!raw.release && !motion && (raw.button & 64) === 0) {
+				swallowing = false;
+				for (let index = list.length - 1; index >= 0; index--) {
+					const box = list[index];
+					let place: ScreenPlace | undefined;
+					try {
+						place = box.place();
+					} catch {
+						place = undefined;
+					}
+					if (!place) continue;
+					const { x, y } = raw;
+					if (x >= place.x && x < place.x + place.width && y >= place.y && y < place.y + place.height) break;
+					swallowing = true;
+					try {
+						box.close();
+					} catch {
+						// a box's failure must not cost the TUI its mouse
+					}
+					return undefined;
+				}
+			} else if (swallowing && (raw.release || (raw.button & 3) !== 3)) {
+				// The drags and the release of the press that closed a box; a move without a button goes on.
+				if (raw.release) swallowing = false;
+				return undefined;
+			}
+			return original.call(this, raw);
+		};
+	}
+	const own = boxes;
+	const box: ClosingBox = { place: () => placeOf(tui, component, overlay), close };
+	own.push(box);
+	const target = component as { dispose?: () => void };
+	const dispose = target.dispose;
+	target.dispose = function (this: unknown) {
+		const index = own.indexOf(box);
+		if (index >= 0) own.splice(index, 1);
+		dispose?.call(this);
+	};
+	return component;
+}
+
+/**
+ * Where `component` was drawn last: an overlay's bounds from its handle, else the place of the innermost box of the
+ * TUI's last layout that holds it, which for a box above the prompt is the editor's.
+ */
+function placeOf(tui: object, component: object, overlay?: () => OverlayPlace | undefined): ScreenPlace | undefined {
+	if (overlay) {
+		const bounds = overlay()?.getBounds();
+		return bounds && { x: bounds.col, y: bounds.row, width: bounds.width, height: bounds.height };
+	}
+	type LayoutBox = { component?: unknown; clip?: ScreenPlace; children?: LayoutBox[] };
+	const holds = (parent: unknown, depth: number): boolean => {
+		if (parent === component) return true;
+		const children = depth < 16 ? (parent as { children?: unknown } | undefined)?.children : undefined;
+		if (!Array.isArray(children)) return false;
+		return children.some((child) => typeof child?.render === "function" && holds(child, depth + 1));
+	};
+	const visit = (box: LayoutBox): ScreenPlace | undefined => {
+		for (const child of box.children ?? []) {
+			const found = visit(child);
+			if (found) return found;
+		}
+		return holds(box.component, 0) ? box.clip : undefined;
+	};
+	const root = (tui as { currentLayout?: { root?: LayoutBox } }).currentLayout?.root;
+	return root ? visit(root) : undefined;
 }
 
 /**
@@ -281,7 +392,7 @@ export default function (pi: ExtensionAPI) {
 					return lines;
 				};
 
-				return {
+				return closeOnOutsideClick(tui, {
 					render(width: number): string[] {
 						const inner = Math.max(1, width - 4);
 						const lines = body(inner);
@@ -335,7 +446,7 @@ export default function (pi: ExtensionAPI) {
 						clearInterval(spinner);
 						listeners.delete(listener);
 					},
-				};
+				}, done);
 			},
 		);
 	}
