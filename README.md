@@ -326,8 +326,9 @@ needs nothing. What changes with a provider other than Claude:
   `pi-claude-bridge`.
 - Subagents name a tier: `small` and `large` resolve on the current provider,
   `Explore` runs on `small`, and a Claude family the provider lacks (`haiku`
-  elsewhere) falls back to its tier. `~/.pi/agent/subagents.json` names the
-  model of a tier per provider where the automatic choice does not fit; see
+  elsewhere) falls back to its tier where a definition names it; an agent call
+  that names it fails. `~/.pi/agent/subagents.json` names the model of a tier
+  per provider where the automatic choice does not fit; see
   [subagents](#subagents).
 - Values that follow Claude's prompt cache can be set per provider:
   `cacheWarmMinutes` in [network-resilience](#network-resilience), and
@@ -1505,14 +1506,18 @@ interrupt it, and answer its questions, and it stays alive after its report.
   without a dialog: its message goes out under your session's name, replies
   and notices come to your session, and your session gets a note of what the
   subagent sent to whom (see [session-socket](#session-socket)).
-- Model: the call's `model`, else the definition's, else a default model,
-  else the current one. The default model comes from a provider
-  ([claude-code-agents](#claude-code-agents):
-  `CLAUDE_CODE_SUBAGENT_MODEL`), else from `defaultModel` in
-  `~/.pi/agent/subagents.json`, such as `{"defaultModel": "sonnet"}`: a
-  subagent without a model of its own then runs on Sonnet instead of the
-  session's model, at half of Opus's price per token. A model is a full model
-  id, `inherit` (the current one), a tier, or a model family:
+- Model: the call's `model`, else the definition's, else a default model, else
+  the current one. The default model comes from a provider
+  ([claude-code-agents](#claude-code-agents): `CLAUDE_CODE_SUBAGENT_MODEL`),
+  else from `defaultModel` in `~/.pi/agent/subagents.json`, such as
+  `{"defaultModel": "sonnet"}`: a subagent without a model of its own then runs
+  on Sonnet instead of the session's model, at half of Opus's price per token. A
+  model is a full model id, `inherit` (the current one), a tier, or a model
+  family, and may end in `:<level>` as Pi's `--model` does (`opus:xhigh`), which
+  sets the thinking level. The call's `model` is binding: one the current
+  provider does not have, an unknown id or a family it lacks, fails the call,
+  and nothing starts; the error names what the call may give instead. The result
+  names the model and the level the agent runs at:
   - `small` and `large` stay with the current model's provider. `small` is
     the newest model of a small family the provider has (`haiku`), else the
     model of the [side tasks](#small-model), the cheapest; `large` is the
@@ -1521,10 +1526,11 @@ interrupt it, and answer its questions, and it stays alive after its report.
     names the model of a tier per provider where that does not fit:
     `{"tiers": {"<provider>": {"small": "<model-id>", "large": "<model-id>"}}}`.
   - [claude-code-agents](#claude-code-agents) adds the families `sonnet`,
-    `opus`, `haiku`, and `fable` and a default model. A family resolves to
-    its newest model on the current provider; one the provider lacks falls
-    back to its tier (`haiku` to `small`, `opus` and `fable` to `large`,
-    `sonnet` to the current model), with a note in the result.
+    `opus`, `haiku`, and `fable` and a default model. A family resolves to its
+    newest model on the current provider; one the provider lacks falls back to
+    its tier (`haiku` to `small`, `opus` and `fable` to `large`, `sonnet` to the
+    current model), with a note in the result. That holds for a definition's
+    model and the default model; the call's fails.
   - The tool offers the tiers and the families the current provider has, and
     renews the offer on a switch to another provider.
   - It also offers a ladder, from the weakest model to the strongest, and the
@@ -1577,13 +1583,16 @@ interrupt it, and answer its questions, and it stays alive after its report.
       families, and `defaultModel` resolve as before.
     - Pi reads it at session start and on a switch of model: after an edit,
       `/reload`.
-- Thinking: a subagent does not take the session's thinking level but the
-  one Pi starts its model at: `modelThinkingLevels` for that model, else
-  `defaultThinkingLevel`, else medium. A definition's `effort` overrides it,
-  and so does `~/.pi/agent/subagents.json` for subagents alone, such as
-  `{"thinking": {"<provider>/<model-id>": "high"}}`. The level is clamped
-  to what the model can, and a resumed agent on another model gets that
-  model's level unless its definition sets `effort`.
+- Thinking: the call's `thinking` (or the `:<level>` after its `model`) sets the
+  level, which the model must have, else the call fails and nothing starts.
+  Without it a subagent does not take the session's thinking level but the one
+  Pi starts its model at: `modelThinkingLevels` for that model, else
+  `defaultThinkingLevel`, else medium. A definition's `effort` overrides it, and
+  so does `~/.pi/agent/subagents.json` for subagents alone, such as
+  `{"thinking": {"<provider>/<model-id>": "high"}}`. The level is clamped to
+  what the model can, and a resumed agent on another model gets that model's
+  level unless its definition or a call named one. A resume that names another
+  model or level continues the agent in a new process on it.
 - `Explore` runs on `small` at medium effort, without the context files, and
   reports after at most 30 turns. A search of many steps costs a fraction
   there of what each step costs in a long conversation, and only the report
@@ -1671,13 +1680,13 @@ Without `subagents.ts` it does nothing.
 - Tool entries in Claude Code's names (`Read`, `Bash`, `Glob`, …) and
   permission rules (`Bash(git *)`) name the matching Pi tools, in every
   definition, those in `.pi/agents/` included.
-- `sonnet`, `opus`, `haiku`, and `fable` as a model resolve to the newest
-  model of that family on the current provider; a family the current model
-  belongs to keeps the current model. Each carries a tier of
-  [subagents](#subagents): `haiku` is `small`, `opus` and `fable` are
-  `large`, `sonnet` stays with the current model. A family the provider lacks
-  falls back to its tier, and the tiers pick these families where the
-  provider has them.
+- `sonnet`, `opus`, `haiku`, and `fable` as a model resolve to the newest model
+  of that family on the current provider; a family the current model belongs to
+  keeps the current model. Each carries a tier of [subagents](#subagents):
+  `haiku` is `small`, `opus` and `fable` are `large`, `sonnet` stays with the
+  current model. A family the provider lacks falls back to its tier where a
+  definition or the default model names it (an agent call that names it fails),
+  and the tiers pick these families where the provider has them.
 - `CLAUDE_CODE_SUBAGENT_MODEL` is the model when neither the call nor the
   definition names one. `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` (default 3) and
   `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` (default 20) set how deep subagents

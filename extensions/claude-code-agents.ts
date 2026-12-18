@@ -8,8 +8,9 @@
  * - Tool entries of every definition in Claude Code's names (Read, Bash, Glob, …) and permission rules (Bash(git *))
  *   name the matching Pi tools (CLAUDE_TO_PI below).
  * - model: sonnet, opus, haiku, and fable resolve to the newest model of that family on the current provider. They
- *   carry the tiers of subagents.ts: haiku is small, sonnet inherit, opus and fable large, so a provider without the
- *   family falls back to that tier, and a tier asked for on a Claude provider picks haiku, or opus before fable.
+ *   carry the tiers of subagents.ts: haiku is small, sonnet inherit, opus and fable large, so on a provider without
+ *   the family a definition's model falls back to that tier (an agent call's fails), and a tier asked for on a
+ *   Claude provider picks haiku, or opus before fable.
  * - CLAUDE_CODE_SUBAGENT_MODEL is the model when neither the call nor the definition names one;
  *   CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH (default 3) and CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS (default 20) set how deep
  *   subagents nest and how many run at once.
@@ -89,8 +90,9 @@ interface SubagentsProvider {
 	/** Model families that resolve to the newest model of the current provider whose id contains them. */
 	modelFamilies?: string[];
 	/**
-	 * The tier of a family: a family the current provider lacks falls back to it, and a tier asked for picks the first
-	 * family of that tier the provider has, in the order given here.
+	 * The tier of a family: a family the current provider lacks falls back to it where a definition or the default
+	 * model names it (an agent call that names it fails), and a tier asked for picks the first family of that tier
+	 * the provider has, in the order given here.
 	 */
 	familyTiers?: Record<string, "small" | "large" | "inherit">;
 	/** The model when neither the call nor the definition names one. */
