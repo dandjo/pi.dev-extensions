@@ -207,7 +207,7 @@ Then add web search, pinned to the tested version, and configure it as
 [Web search](#web-search) describes:
 
 ```bash
-pi install npm:pi-web-access@0.44.0
+pi install npm:pi-web-access@0.49.0
 ```
 
 For OpenProject, set the instance and your API token as
@@ -310,7 +310,7 @@ pi -e ./extensions/web-tools.ts
 
 To turn an extension off, disable it in `pi config` and `/reload`.
 `pi remove git:github.com/dandjo/pi.dev-extensions` removes them all.
-`pi remove npm:pi-web-access@0.44.0` removes web search.
+`pi remove npm:pi-web-access@0.49.0` removes web search.
 `pi mcp remove chrome-devtools` removes the browser connection.
 
 ## Another provider
@@ -2629,7 +2629,7 @@ provider and model are in use:
 ## Web search
 
 `web_search` comes from the npm package
-[pi-web-access](https://github.com/nicobailon/pi-web-access), pinned to 0.44.0,
+[pi-web-access](https://github.com/nicobailon/pi-web-access), pinned to 0.49.0,
 together with `source_check` (evidence for a claim) and `get_search_content`
 (the full stored results of a search).
 
