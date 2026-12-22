@@ -17,11 +17,14 @@
  * - After a start or /reload, the time of the last request comes from the session: a conversation idle for
  *   prepareMinutes is summarised at once, but only while its cache is still warm. Once coldMinutes have passed, a
  *   summary would cost a full read of the conversation, as much as the next message, so none is written.
+ * - A switch to a model whose window is too small for the conversation compacts the idle session after
+ *   switchSeconds. Pi checks its threshold only around a request, so the session would stay over the limit until the
+ *   next message, which then waits for the compaction. Switching back within that time keeps the conversation.
  * - Only in the interactive session: a subagent and print mode end with their run.
  * - Settings, all optional, in ~/.pi/agent/idle-compaction.json: {"enabled": true, "minTokens": 100000,
- *   "prepareMinutes": 50, "coldMinutes": 60}. Under "providers", every key can be set for one provider and wins there
- *   over the top level, for a provider whose cache lives shorter ({"providers": {"openai": {"coldMinutes": 10,
- *   "prepareMinutes": 5}}}).
+ *   "prepareMinutes": 50, "coldMinutes": 60, "switchSeconds": 30}. Under "providers", every key can be set for one
+ *   provider and wins there over the top level, for a provider whose cache lives shorter ({"providers": {"openai":
+ *   {"coldMinutes": 10, "prepareMinutes": 5}}}).
  */
 
 import { readFileSync } from "node:fs";
@@ -33,6 +36,8 @@ import {
 	generateSummaryWithUsage,
 	getAgentDir,
 	getLatestCompactionEntry,
+	SettingsManager,
+	shouldCompact,
 } from "@earendil-works/pi-coding-agent";
 
 const CONFIG_FILE = path.join(getAgentDir(), "idle-compaction.json");
@@ -42,9 +47,16 @@ interface Settings {
 	minTokens: number;
 	prepareMinutes: number;
 	coldMinutes: number;
+	switchSeconds: number;
 }
 
-const DEFAULTS: Settings = { enabled: true, minTokens: 100_000, prepareMinutes: 50, coldMinutes: 60 };
+const DEFAULTS: Settings = {
+	enabled: true,
+	minTokens: 100_000,
+	prepareMinutes: 50,
+	coldMinutes: 60,
+	switchSeconds: 30,
+};
 
 interface Summary {
 	text: string;
@@ -78,6 +90,7 @@ function readSettings(provider: string | undefined): Settings {
 		minTokens: num("minTokens"),
 		prepareMinutes: num("prepareMinutes"),
 		coldMinutes: num("coldMinutes"),
+		switchSeconds: num("switchSeconds"),
 	};
 }
 
@@ -98,6 +111,19 @@ function lastResponseTime(ctx: ExtensionContext): number | undefined {
 	return undefined;
 }
 
+/** Whether the conversation is over the threshold at which Pi compacts for the current model. */
+function overThreshold(ctx: ExtensionContext): boolean {
+	const usage = ctx.getContextUsage();
+	if (!ctx.model || usage?.tokens == null) return false;
+	try {
+		const settings = SettingsManager.create(ctx.cwd, getAgentDir(), { projectTrusted: ctx.isProjectTrusted() });
+		return shouldCompact(usage.tokens, usage.contextWindow, settings.getCompactionSettings(ctx.model));
+	} catch {
+		// An invalid compaction setting: Pi reports it with the next request.
+		return false;
+	}
+}
+
 function fileLists(fileOps: { read: Set<string>; written: Set<string>; edited: Set<string> }): string {
 	const modified = new Set([...fileOps.edited, ...fileOps.written]);
 	const read = [...fileOps.read].filter((file) => !modified.has(file)).sort();
@@ -110,6 +136,8 @@ function fileLists(fileOps: { read: Set<string>; written: Set<string>; edited: S
 export default function (pi: ExtensionAPI) {
 	let lastRequestAt: number | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	/** Runs after a switch to a model the conversation is too long for. */
+	let switchTimer: ReturnType<typeof setTimeout> | undefined;
 	let prepared: Prepared | undefined;
 	/** Handed to session_before_compact while this extension compacts. */
 	let applying: Summary | undefined;
@@ -122,6 +150,33 @@ export default function (pi: ExtensionAPI) {
 	function stopTimer(): void {
 		if (timer) clearTimeout(timer);
 		timer = undefined;
+	}
+
+	function stopSwitchTimer(): void {
+		if (switchTimer) clearTimeout(switchTimer);
+		switchTimer = undefined;
+	}
+
+	/** Compacts the session, with this summary or else with one Pi writes, and tells whether it did. */
+	async function compact(ctx: ExtensionContext, summary: Summary | undefined): Promise<boolean> {
+		applying = summary;
+		const done = await new Promise<boolean>((resolve) =>
+			ctx.compact({ onComplete: () => resolve(true), onError: () => resolve(false) }),
+		);
+		applying = undefined;
+		return done;
+	}
+
+	async function compactAfterSwitch(ctx: ExtensionContext): Promise<void> {
+		switchTimer = undefined;
+		if (!ctx.isIdle() || !overThreshold(ctx)) return;
+		stopTimer();
+		const pending = prepared;
+		prepared = undefined;
+		// A summary written already for the idle conversation serves here as well.
+		const usable = pending?.settled && conversationAnchor(ctx) === pending.anchor;
+		if (!usable) pending?.abort.abort();
+		await compact(ctx, usable ? await pending.result : undefined);
 	}
 
 	function prepare(ctx: ExtensionContext): void {
@@ -183,6 +238,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		stopTimer();
+		stopSwitchTimer();
 		drop();
 		lastRequestAt = lastResponseTime(ctx);
 		schedule(ctx);
@@ -190,11 +246,29 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", () => {
 		stopTimer();
+		stopSwitchTimer();
 		drop();
 	});
 
 	pi.on("agent_start", () => {
 		stopTimer();
+		stopSwitchTimer();
+	});
+
+	pi.on("model_select", (event, ctx) => {
+		stopSwitchTimer();
+		// During a run, Pi checks the threshold itself after the response.
+		if (ctx.mode !== "tui" || event.source === "restore" || !ctx.isIdle()) return;
+		const settings = readSettings(event.model.provider);
+		if (!settings.enabled || !overThreshold(ctx)) return;
+		// A warning, as Pi's own line on the switch would replace an info at once.
+		ctx.ui.notify(
+			`The conversation is too long for ${event.model.name}: ` +
+				`compacting in ${settings.switchSeconds} s, unless you switch back.`,
+			"warning",
+		);
+		switchTimer = setTimeout(() => void compactAfterSwitch(ctx), settings.switchSeconds * 1000);
+		switchTimer.unref?.();
 	});
 
 	pi.on("message_end", (event) => {
@@ -209,6 +283,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("input", async (_event, ctx) => {
 		stopTimer();
+		stopSwitchTimer();
 		const pending = prepared;
 		if (!pending) return { action: "continue" };
 		prepared = undefined;
@@ -221,12 +296,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		const summary = await pending.result;
 		if (!summary || conversationAnchor(ctx) !== pending.anchor) return { action: "continue" };
-		applying = summary;
-		const done = await new Promise<boolean>((resolve) =>
-			ctx.compact({ onComplete: () => resolve(true), onError: () => resolve(false) }),
-		);
-		applying = undefined;
-		if (done) {
+		if (await compact(ctx, summary)) {
 			const idle = Math.round((Date.now() - (lastRequestAt ?? Date.now())) / 60_000);
 			ctx.ui.notify(
 				`Idle compaction: the prompt cache expired after ${idle} min; the summary written meanwhile replaced the conversation.`,
@@ -237,6 +307,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_before_compact", (event) => {
+		stopSwitchTimer();
 		const summary = applying;
 		if (!summary || event.reason !== "manual") return undefined;
 		const { preparation } = event;

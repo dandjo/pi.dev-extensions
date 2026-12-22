@@ -37,7 +37,7 @@ names `extensions/`, which holds one file per extension.
 | `background-agents.ts`      | The agent panel below the prompt: ↓ to the agents, Enter opens one, Ctrl+B to background  | `subagents.ts`                                                   |
 | `network-resilience.ts`     | Claude Code's handling of dropped connections: stall notice, restart, network wait        | —                                                                |
 | `auto-continue.ts`          | Waits out a used-up usage limit, quota, or rate limit and continues after the reset       | —                                                                |
-| `idle-compaction.ts`        | Summarises an idle conversation in the background; used once the prompt cache expired     | —                                                                |
+| `idle-compaction.ts`        | Compacts an idle session once its cache expired or a newly chosen model is too small      | —                                                                |
 | `compaction-cut.ts`         | Cuts a compaction where measured tokens reach the kept part, not where Pi estimates it    | —                                                                |
 | `compact.ts`                | Adds `compact`: the model compacts the session on its own and then continues the task     | —                                                                |
 | `wait.ts`                   | Adds `wait`: checks a command or tool until a condition holds, without model requests     | —                                                                |
@@ -2459,12 +2459,18 @@ the price of the whole context.
   only while its cache is still warm. A session resumed after the hour gets
   no summary: it would cost a full read of the conversation, as much as the
   next message.
+- A switch to a model whose window is too small for the conversation, such as
+  from 1M to 200k tokens, compacts the idle session after 30 seconds, and a
+  notice says so. Pi itself checks its threshold only around a request, so
+  your next message would wait for the compaction. Switching back within the
+  30 seconds keeps the conversation as it is.
 - It works in the interactive session only: a subagent ends with its run, and
   so does print mode.
 - Settings, all optional, in `~/.pi/agent/idle-compaction.json`: `enabled`
-  (true), `minTokens` (100000), `prepareMinutes` (50), and `coldMinutes`
-  (60). Under `providers`, each of them can be set for one provider and wins
-  there over the top level, for a provider whose cache lives shorter:
+  (true), `minTokens` (100000), `prepareMinutes` (50), `coldMinutes` (60),
+  and `switchSeconds` (30). Under `providers`, each of them can be set for
+  one provider and wins there over the top level, for a provider whose cache
+  lives shorter:
   `{"providers": {"openai": {"prepareMinutes": 5, "coldMinutes": 10}}}`.
 
 ## compact
